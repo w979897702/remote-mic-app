@@ -50,7 +50,6 @@ struct ButtonProfileFileOpeningTests {
         let controller = NSHostingController(rootView: SettingsView(
             model: model,
             buttonProfileImportRequests: requests,
-            updateInformation: UpdateInformationStore(userDefaults: defaults),
             initialSection: .connection
         ).environmentObject(LocalizationStore(settings: settings))
             .onAppear {
@@ -114,8 +113,6 @@ struct ButtonProfileFileOpeningTests {
         let controller = NSHostingController(rootView: RemoteMicRootView(
             model: model,
             buttonProfileImportRequests: requests,
-            updateInformation: UpdateInformationStore(userDefaults: defaults),
-            checkForUpdates: {}, refreshUpdateInformation: {},
             setDockIconVisible: { _ in },
             setStatusBarIconVisible: { _ in },
             syncEntryPointVisibility: {}

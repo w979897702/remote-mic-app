@@ -253,13 +253,6 @@ enum SettingsScreenshotRenderer {
                 powerStates: remoteCardPowerStates
             )
         }
-        let updateInformation = UpdateInformationStore(userDefaults: defaults)
-        seedAvailableUpdate(updateInformation, language: language)
-        if ProcessInfo.processInfo.environment[
-            "REMOTE_MIC_SETTINGS_SCREENSHOT_UPDATE_SEEN"
-        ] == "1" {
-            updateInformation.markAvailableUpdateSeen()
-        }
         let localization = LocalizationStore(settings: settings, resourceBundle: RemoteMicResourceBundle.mainOrDevelopment)
         model.privateFeature.updateLocaleIdentifier(localization.locale.identifier)
         model.macroFeature.updateLocaleIdentifier(localization.locale.identifier)
@@ -329,7 +322,6 @@ enum SettingsScreenshotRenderer {
             let section = sections.first { $0.rawValue == onlySection } ?? onlySection.map { SettingsSection(rawValue: $0) } ?? .mapping
             let controller = NSHostingController(rootView: SettingsView(
                 model: model,
-                updateInformation: updateInformation,
                 initialSection: section,
                 initialShareSection: section == .statistics && expandsShare ? section : nil,
                 initialMappingEditingButton: section == .mapping && opensMappingEditor ? .ok : nil,
@@ -370,7 +362,6 @@ enum SettingsScreenshotRenderer {
         for section in sections where onlySection == nil || onlySection == section.rawValue {
             let rootView = SettingsView(
                 model: model,
-                updateInformation: updateInformation,
                 initialSection: section,
                 initialShareSection: section == .statistics && expandsShare ? section : nil,
                 initialMappingEditingButton: section == .mapping && opensMappingEditor
@@ -479,26 +470,6 @@ enum SettingsScreenshotRenderer {
                     applicationName: "Notes", bundleIdentifier: "com.apple.Notes")
             }
         }
-    }
-
-    private static func seedAvailableUpdate(
-        _ updateInformation: UpdateInformationStore,
-        language: AppLanguage
-    ) {
-        let notes: String
-        switch language {
-        case .simplifiedChinese:
-            notes = "优化设置页面结构\n权限与日志集中管理\n修复已知问题"
-        case .system, .english:
-            notes = "Refined the Settings layout\nCentralized permissions and logs\nFixed known issues"
-        }
-        updateInformation.setAvailable(
-            displayVersion: "1.9.22",
-            buildVersion: "183",
-            archiveURL: nil,
-            fallbackDescription: notes,
-            localeIdentifier: language.rawValue
-        )
     }
 
     private static func seedStatisticsForScreenshot(_ settings: AppSettings) {

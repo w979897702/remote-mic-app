@@ -4,7 +4,6 @@ import SwiftUI
 struct SettingsSidebarRow: View {
     let title: Text
     let systemImage: String
-    var showsUpdateBadge = false
 
     var body: some View {
         HStack(alignment: .center, spacing: 8) {
@@ -20,15 +19,8 @@ struct SettingsSidebarRow: View {
                 .lineLimit(nil)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            if showsUpdateBadge {
-                Circle()
-                    .fill(Color.red)
-                    .frame(width: 6, height: 6)
-                    .accessibilityHidden(true)
-            }
         }
-        .padding(.leading, 9)
-        .padding(.trailing, showsUpdateBadge ? 7 : 9)
+        .padding(.horizontal, 9)
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
         .contentShape(Rectangle())

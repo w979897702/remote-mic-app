@@ -13,13 +13,13 @@
 - Swift tools version：6.2；发布机当前使用 Swift 6.3，源码以 Swift 5 语言模式编译；
 - 发布签名：本地开发构建保持带固定 designated requirement 的 ad-hoc 签名。自 v1.3.0 起的正式发布使用 Developer ID Application 与 Developer ID Installer 签名；应用和驱动启用 Hardened Runtime 与可信时间戳，应用、两个 PKG 和 DMG 都经过 Apple 公证并 stapled。
 
-两条发行线保持独立产物与更新源：Apple Silicon 使用默认文件名和 `appcast.xml`，Intel 使用带 `Intel` 的文件名和 `appcast-intel.xml`。构建与验证脚本分别固定目标架构和最低系统版本，不生成 Universal 包。
+Apple Silicon 和 Intel 分别构建。构建与验证脚本分别固定目标架构和最低系统版本，不生成 Universal 包。
 
 ## 模块结构
 
 | 模块 | 主要职责 |
 | --- | --- |
-| `RemoteMicApp.swift` | AppKit 生命周期、菜单栏图标、左键设置窗口、右键菜单、关于与版本菜单项、Sparkle 手动更新入口 |
+| `RemoteMicApp.swift` | AppKit 生命周期、菜单栏图标、左键设置窗口、右键菜单、关于与版本菜单项 |
 | `SettingsView.swift` | 设置界面、状态展示、音频选择、按键映射和权限入口；macOS 26 使用 Liquid Glass，macOS 14/15 使用兼容样式 |
 | `BridgeAppModel.swift` | 蓝牙、音频、HID、语音键映射和 UI 状态的协调层 |
 | `XiaomiBluetoothBridge.swift` | CoreBluetooth 扫描、连接、能力协商、语音会话和自动重连 |
@@ -35,7 +35,7 @@
 
 应用支持简体中文和英文。语言选择保存在 AppSettings 中；LocalizationStore 不修改 AppleLanguages，而是直接发布新的 Locale。SwiftUI 使用环境 Locale 刷新静态文案，AppKit 菜单栏边界重建菜单和窗口标题；动态状态保存为资源键与参数，因此语言切换后无需重启即可重新渲染。
 
-应用包同时包含 en.lproj 和 zh-Hans.lproj 的 Localizable.strings、InfoPlist.strings 与内置帮助。系统权限提示与 Sparkle 等第三方界面仍由 macOS 或第三方组件在下次显示时决定语言。
+应用包同时包含 en.lproj 和 zh-Hans.lproj 的 Localizable.strings、InfoPlist.strings 与内置帮助。系统权限提示的语言由 macOS 决定。
 
 ## 蓝牙与 ATVV
 
@@ -119,7 +119,7 @@ Fn 层键位清单、修饰键标志位含义和快捷键注入的日志判读�
 应用包声明 `LSUIElement`。运行时，Dock 偏好开启或设置窗口打开时使用 `.regular`，其余情况使用 `.accessory`。两个入口都关闭时，启动会打开设置窗口。状态栏按钮同时接收左右鼠标抬起事件。
 
 - 左键：创建或置前默认及最小尺寸为 1020×772 的可缩放设置窗口；
-- 右键：显示连接、音频、HID 状态，以及重新连接、打开设置、日志、关于、版本号、检查更新、GitHub 和退出菜单。
+- 右键：显示连接、音频、HID 状态，以及重新连接、打开设置、日志、关于、版本号、GitHub 和退出菜单。
 
 设置窗口在 macOS 26 使用原生 `glassEffect`、glass button style 和滚动边缘效果；macOS 14/15 使用标准按钮、系统 Material 面板和兼容选中状态。两套样式共用相同功能与布局，并跟随系统浅色、深色、降低透明度与增强对比度设置。
 
@@ -178,7 +178,9 @@ DMG 根目录严格只有 `Install SayAll.pkg`；App-only ZIP 与对应架构的
 
 `verify-dmg.sh` 校验 SHA-256、HFS+ 镜像、唯一根入口和安装 PKG payload。应用 bundle、卸载 PKG、版本号、架构、最低系统、签名与本地路径泄漏继续由各自产物校验器覆盖；正式模式还校验 Developer ID Team、Hardened Runtime、PKG/DMG 签名、stapled 公证票据与 Gatekeeper 评估。
 
-Sparkle `2.9.6` 通过 SwiftPM 嵌入应用。更新源和 EdDSA 公钥位于应用的 `Info.plist`；私钥仅存储在发布者本机的受限存储中，不进入项目或 Release。`SUEnableAutomaticChecks=true` 与 `SUScheduledCheckInterval=86400` 启用每日自动检查；`SUAutomaticallyUpdate=false` 与 `SUAllowsAutomaticUpdates=false` 禁止静默下载或自动安装。用户仍可选择菜单中的“检查更新…”立即检查。Sparkle 仅更新应用 bundle，不安装或替换兼容麦克风驱动。
+本地版不嵌入更新框架。启动时比较上次和当前构建号，旧安装缺少构建记录时仍读取历史启动标记，用于引导迁移、权限修复和 HID 恢复。
+
+### 上游发布与更新流程（不适用于本地版）
 
 预览版发布采用两阶段 main-based 流程。版本和 Build 先通过普通 PR 合入 main；随后 .github/workflows/mac-release-package.yml 在受保护 mac-release Environment 中从精确 main SHA 构建 Apple Silicon 与 Intel 两条 lane，完成 Developer ID 签名、公证、staple、ZIP/DMG/PKG/appcast 校验，并上传不可变 payload artifact 和 stage record。该 workflow 不创建 Tag、Release 或公开 appcast。
 
@@ -201,7 +203,7 @@ Sparkle `2.9.6` 通过 SwiftPM 嵌入应用。更新源和 EdDSA 公钥位于应
 
 `1.4.2` / `1.4.3` 的安装 PKG 曾在 `postinstall` 中先把应用目录内的普通文件全部改为 `0644`，随后只把 `Contents/MacOS/RemoteMic` 恢复为 `0755`。这会在安装完成后移除 Sparkle、`Autoupdate`、Updater 及 XPC 服务的执行权限。原始 App、ZIP、PKG、DMG 的签名、公证和 Gatekeeper 检查仍可能全部通过，因为错误发生在安装后的文件权限改写阶段；因此只验证发布产物不足以发现该问题。
 
-安装后的应用必须保持以下文件为 `0755`：
+包含 Sparkle 的上游安装包必须保持以下文件为 `0755`：
 
 - `Contents/MacOS/RemoteMic`；
 - `Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle`；

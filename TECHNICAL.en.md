@@ -13,13 +13,13 @@ This document is for developers, auditors, and release engineers. It describes t
 - Swift tools version: 6.2; the current release Mac uses Swift 6.3, with source compiled in Swift 5 language mode
 - Release signing: local development builds retain ad-hoc signing with a fixed designated requirement. Starting with v1.3.0, official releases use Developer ID Application and Developer ID Installer signing; the app and driver use the Hardened Runtime and trusted timestamps, while the app, both PKGs, and the DMG are notarized by Apple and stapled.
 
-The release lines use separate artifacts and update feeds: Apple Silicon keeps the default names and `appcast.xml`, while Intel uses names containing `Intel` and `appcast-intel.xml`. Build and verification scripts pin each architecture and minimum system version independently; no Universal package is produced.
+Apple Silicon and Intel builds use separate artifacts. Build and verification scripts pin the architecture and minimum system version for each build.
 
 ## Localization
 
 The app supports Simplified Chinese and English. LocalizationStore persists the user's language preference in AppSettings and resolves either the chosen language or the current system language without changing AppleLanguages. It keeps dynamic state as LocalizedMessage keys and arguments, so an open settings window, status menu, tooltips, about panel, and built-in help redraw immediately after a language selection.
 
-SwiftUI receives the selected locale through its environment. The small AppKit boundary in RemoteMicApp.swift rebuilds its status menu and updates window chrome when LocalizationStore publishes a new locale. System permission prompts and Sparkle use macOS or their own current localization on the next presentation; they are not forced or restarted.
+SwiftUI receives the selected locale through its environment. The small AppKit boundary in RemoteMicApp.swift rebuilds its status menu and updates window chrome when LocalizationStore publishes a new locale. macOS controls the language of system permission prompts.
 
 The bundle contains en.lproj and zh-Hans.lproj with Localizable.strings, InfoPlist.strings, and localized Markdown help. The base Info.plist is English, while Chinese display and Bluetooth permission text are supplied through zh-Hans.lproj.
 
@@ -27,7 +27,7 @@ The bundle contains en.lproj and zh-Hans.lproj with Localizable.strings, InfoPli
 
 | Module | Main responsibility |
 | --- | --- |
-| RemoteMicApp.swift | AppKit lifecycle, status item, settings window, right-click menu, About/version, language menu, and Sparkle manual update entry |
+| RemoteMicApp.swift | AppKit lifecycle, status item, settings window, right-click menu, About/version and language menu |
 | SettingsView.swift | Settings UI, status, audio selection, button mapping, and permissions; Liquid Glass on macOS 26 with compatibility styling on macOS 14/15 |
 | Localization.swift | language selection, locale resolution, localized resources, and dynamic message rendering |
 | BridgeAppModel.swift | coordination of Bluetooth, audio, HID, voice-key mapping, and UI state |
@@ -118,7 +118,7 @@ Fn-layer key usages, modifier flag bits, and the log-reading rules for shortcut 
 The bundle declares `LSUIElement`. At runtime, SayAll uses `.regular` when the Dock preference is on or the settings window is open. Otherwise it uses `.accessory`. Launch opens Settings when both entry points are disabled. The status item receives left and right mouse-up events.
 
 - Left-click creates or brings forward the resizable settings window, whose default and minimum size is 1020×772.
-- Right-click shows connection, audio, and HID status plus reconnect, settings, logs, language, About, version, update, GitHub, and Quit actions.
+- Right-click shows connection, audio, and HID status plus reconnect, settings, logs, language, About, version, GitHub, and Quit actions.
 
 On macOS 26, the settings window uses native `glassEffect`, glass button styles, and scroll-edge effects. On macOS 14/15 it uses standard buttons, system Material panels, and compatible selection states. Both paths share the same functionality and layout and follow the system light/dark appearance, reduced transparency, and increased contrast settings.
 
@@ -171,7 +171,9 @@ The DMG root contains only `Install SayAll.pkg`. The app-only ZIP and architectu
 
 verify-dmg.sh validates the SHA-256, HFS+ image, single root entry, and install-PKG payload. The app bundle, uninstall PKG, versions, architecture, minimum OS, signatures, localized resources, and absence of leaked local paths remain covered by their dedicated artifact verifiers. Official mode also validates the Developer ID Team, Hardened Runtime, PKG/DMG signatures, stapled notarization tickets, and Gatekeeper assessment.
 
-Sparkle 2.9.6 is embedded through SwiftPM. Its feed URL and EdDSA public key are in Info.plist; the private key remains in the publisher's restricted local storage and never enters the project or a release. SUEnableAutomaticChecks=true with SUScheduledCheckInterval=86400 enables daily checks, while SUAutomaticallyUpdate=false and SUAllowsAutomaticUpdates=false prevent silent downloads or automatic installation. The menu command remains available for immediate checks. Sparkle updates the app bundle only and never installs or replaces the compatibility microphone driver.
+Local builds omit the updater. At launch, SayAll compares build numbers and checks the legacy launch flag for older installations without a recorded build. This preserves onboarding migration, permission repair, and HID recovery.
+
+### Upstream release and update process (does not apply to local builds)
 
 Preview publication uses one main-based two-stage flow. Version and build metadata first land through a normal PR. Then .github/workflows/mac-release-package.yml runs in the protected mac-release Environment from one exact main SHA, builds Apple Silicon and Intel lanes, performs Developer ID signing, notarization, stapling, ZIP/DMG/PKG/appcast verification, and uploads one immutable payload artifact plus a stage record. It creates no tag, Release, or public appcast.
 
@@ -194,7 +196,7 @@ Installer scripts run on the end user's Mac and may depend only on system comman
 
 The `1.4.2` / `1.4.3` installer PKGs changed every regular file in the app directory to mode `0644` during `postinstall`, then restored `0755` only on `Contents/MacOS/RemoteMic`. This removed executable permissions from Sparkle, Autoupdate, Updater, and the XPC services after installation. The original app, ZIP, PKG, and DMG could still pass signing, notarization, and Gatekeeper checks because the damaging permission rewrite happened after installation. Validating release artifacts alone therefore cannot detect this failure.
 
-The installed app must keep these files at mode `0755`:
+Upstream packages with Sparkle must keep these files at mode `0755`:
 
 - `Contents/MacOS/RemoteMic`
 - `Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle`

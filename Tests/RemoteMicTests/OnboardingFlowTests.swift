@@ -2891,7 +2891,6 @@ struct OnboardingFlowTests {
         completed.customMappingEnabled = true
         completed.showDockIcon = false
         completed.openMainWindowAtLaunch = false
-        completed.checksForPreReleaseUpdates = true
         completed.setAction(.escape, for: .ok)
 
         completed.restartOnboarding()
@@ -2905,7 +2904,6 @@ struct OnboardingFlowTests {
         #expect(restarted.customMappingEnabled)
         #expect(!restarted.showDockIcon)
         #expect(!restarted.openMainWindowAtLaunch)
-        #expect(restarted.checksForPreReleaseUpdates)
         #expect(restarted.action(for: .ok) == .escape)
     }
 

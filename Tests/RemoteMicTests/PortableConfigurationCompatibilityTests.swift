@@ -322,7 +322,6 @@ private struct Legacy1921PersonalizedConfiguration: Codable {
     let applicationLanguage: AppLanguage
     let showDockIcon: Bool
     let openMainWindowAtLaunch: Bool?
-    let checksForPreReleaseUpdates: Bool?
     let experimentalContinuousRecordingEnabled: Bool?
     let voiceFnTapModeEnabled: Bool?
     let voiceKeyMode: VoiceKeyMode?

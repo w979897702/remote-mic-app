@@ -59,7 +59,6 @@ private struct PersonalizedConfiguration: Codable {
     let showDockIcon: Bool
     let showStatusBarIcon: Bool?
     let openMainWindowAtLaunch: Bool?
-    let checksForPreReleaseUpdates: Bool?
     let experimentalContinuousRecordingEnabled: Bool?
     let voiceFnTapModeEnabled: Bool?
     let voiceKeyMode: VoiceKeyMode?
@@ -332,7 +331,6 @@ final class AppSettings: ObservableObject {
         static let showDockIcon = "showDockIcon"
         static let showStatusBarIcon = "showStatusBarIcon"
         static let openMainWindowAtLaunch = "openMainWindowAtLaunch"
-        static let checksForPreReleaseUpdates = "checksForPreReleaseUpdates"
         static let experimentalContinuousRecordingEnabled = "experimentalContinuousRecordingEnabled"
         static let voiceFnTapModeEnabled = "voiceFnTapModeEnabled"
         static let chromecastAllowSystemReservedKeys = "chromecast.allowSystemReservedKeys"
@@ -658,12 +656,6 @@ final class AppSettings: ObservableObject {
 
     @Published var openMainWindowAtLaunch: Bool {
         didSet { defaults.set(openMainWindowAtLaunch, forKey: Keys.openMainWindowAtLaunch) }
-    }
-
-    @Published var checksForPreReleaseUpdates: Bool {
-        didSet {
-            defaults.set(checksForPreReleaseUpdates, forKey: Keys.checksForPreReleaseUpdates)
-        }
     }
 
     @Published private(set) var experimentalContinuousRecordingEnabled: Bool {
@@ -1075,7 +1067,6 @@ final class AppSettings: ObservableObject {
         openMainWindowAtLaunch = defaults.object(forKey: Keys.openMainWindowAtLaunch) == nil
             ? true
             : defaults.bool(forKey: Keys.openMainWindowAtLaunch)
-        checksForPreReleaseUpdates = defaults.bool(forKey: Keys.checksForPreReleaseUpdates)
         experimentalContinuousRecordingEnabled = defaults.bool(
             forKey: Keys.experimentalContinuousRecordingEnabled
         )
@@ -2592,7 +2583,6 @@ final class AppSettings: ObservableObject {
             showDockIcon: showDockIcon,
             showStatusBarIcon: showStatusBarIcon,
             openMainWindowAtLaunch: openMainWindowAtLaunch,
-            checksForPreReleaseUpdates: checksForPreReleaseUpdates,
             experimentalContinuousRecordingEnabled: experimentalContinuousRecordingEnabled,
             voiceFnTapModeEnabled: voiceFnTapModeEnabled,
             voiceKeyMode: voiceKeyMode,
@@ -2832,7 +2822,6 @@ final class AppSettings: ObservableObject {
         showDockIcon = c.showDockIcon
         if let value = c.showStatusBarIcon { showStatusBarIcon = value }
         if let value = c.openMainWindowAtLaunch { openMainWindowAtLaunch = value }
-        if let value = c.checksForPreReleaseUpdates { checksForPreReleaseUpdates = value }
         voiceKeyMode = c.voiceKeyMode ?? .function
         voiceFnTapModeEnabled = c.voiceFnTapModeEnabled ?? false
         applyContinuousRecordingExperimentState(enabled: c.experimentalContinuousRecordingEnabled ?? false,
@@ -3049,9 +3038,6 @@ final class AppSettings: ObservableObject {
         }
         if let openMainWindowAtLaunch = configuration.openMainWindowAtLaunch {
             self.openMainWindowAtLaunch = openMainWindowAtLaunch
-        }
-        if let checksForPreReleaseUpdates = configuration.checksForPreReleaseUpdates {
-            self.checksForPreReleaseUpdates = checksForPreReleaseUpdates
         }
         voiceKeyMode = importedVoiceKeyConfiguration.mode
         voiceFnTapModeEnabled = importedVoiceKeyConfiguration.fnTapModeEnabled && voiceKeyMode == .function

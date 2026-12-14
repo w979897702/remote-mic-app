@@ -61,13 +61,12 @@ struct SettingsPageRegressionTests {
     }
 
     @MainActor @Test func sidebarRowsGrowForLongNamesWithoutShrinkingText() {
-        func height(_ title: String, badge: Bool = false) -> CGFloat {
+        func height(_ title: String) -> CGFloat {
             NSHostingView(rootView: SettingsSidebarRow(
-                title: Text(verbatim: title), systemImage: "person.crop.circle",
-                showsUpdateBadge: badge
+                title: Text(verbatim: title), systemImage: "person.crop.circle"
             ).frame(width: 124).fixedSize(horizontal: false, vertical: true)).fittingSize.height
         }
-        #expect(height("Settings", badge: true) == 40)
+        #expect(height("Settings") == 40)
         #expect(height("Button Profiles") == 40)
         #expect(height("Christopher Anderson") == 40)
         #expect(height("Christopher Alexander Anderson") > 40)
@@ -452,7 +451,6 @@ struct SettingsPageRegressionTests {
         #expect(source.contains("about.preferences.launch_at_login"))
         #expect(source.contains("about.preferences.open_main_window_at_launch"))
         #expect(source.contains("diagnostics.logs.copy_summary"))
-        #expect(source.contains("about.version.release_notes_title"))
     }
 
     @Test func applicationEditMenuPreservesStandardTextEditingShortcuts() throws {
@@ -1841,13 +1839,7 @@ struct SettingsPageRegressionTests {
         )
 
         let settingsPage = try #require(source.components(separatedBy: "private var aboutPage").last)
-        #expect(settingsPage.contains("updateInformationContent"))
-        #expect(settingsPage.contains("about.version.check_prerelease"))
-        #expect(settingsPage.contains("about.version.update_to"))
         #expect(settingsPage.contains("settingsPage(contentPadding: 28)"))
-        #expect(!settingsPage.contains("settings.application_updates.title"))
-        #expect(!settingsPage.contains("about.version.recheck"))
-        #expect(!settingsPage.contains("about.version.history"))
         #expect(settingsPage.contains("ForEach(AppLanguage.allCases)"))
         #expect(settingsPage.contains(".pickerStyle(.segmented)"))
         let languageSectionStart = try #require(
@@ -1864,15 +1856,6 @@ struct SettingsPageRegressionTests {
         #expect(languageSection.contains(".frame(maxWidth: .infinity, alignment: .leading)"))
         #expect(!settingsPage.contains("help.glossary.open"))
         #expect(!settingsPage.contains("openGlossary"))
-
-        let appSource = try String(
-            contentsOf: root.appendingPathComponent("Sources/RemoteMic/RemoteMicApp.swift"),
-            encoding: .utf8
-        )
-        #expect(appSource.contains("SPUStandardUserDriverDelegate"))
-        #expect(appSource.contains("userDriverDelegate: self"))
-        #expect(appSource.contains("standardUserDriverShouldShowVersionHistory(for item: SUAppcastItem) -> Bool"))
-        #expect(appSource.contains("semantic_newer_but_sparkle_rejected"))
     }
 
     @Test func settingsPageUsesAnInlineAppIconPickerWithoutUnavailablePlaceholders() throws {
@@ -1955,7 +1938,7 @@ struct SettingsPageRegressionTests {
 
         let versionSummary = try #require(
             source.components(separatedBy: "Text(currentVersionWithBuild)").last?
-                .components(separatedBy: "if case let .available(update)").first
+                .components(separatedBy: "hardwareAnnouncementPanel").first
         )
         #expect(!versionSummary.contains(".onTapGesture"))
         #expect(!versionSummary.contains(".gesture"))
@@ -2070,33 +2053,6 @@ struct SettingsPageRegressionTests {
             .about,
             .statistics,
         ])
-    }
-
-    @Test func updateBadgeBelongsOnlyToTheSettingsSidebarEntry() throws {
-        for section in SettingsSection.allCases {
-            #expect(SettingsPageBehavior.showsUpdateBadge(
-                for: section,
-                hasUnseenUpdate: true
-            ) == (section == .about))
-            #expect(SettingsPageBehavior.marksUpdateAsSeen(
-                whenSelecting: section
-            ) == (section == .about))
-        }
-        #expect(!SettingsPageBehavior.showsUpdateBadge(
-            for: .about,
-            hasUnseenUpdate: false
-        ))
-
-        let root = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let source = try String(
-            contentsOf: root.appendingPathComponent("Sources/RemoteMic/SettingsView.swift"),
-            encoding: .utf8
-        )
-        #expect(source.contains("selectSidebarSection(section)"))
-        #expect(source.contains("updateInformation.markAvailableUpdateSeen()"))
     }
 
     @Test func profileSidebarUsesTheLoginFallbackAndSanitizedAccountDisplayName() throws {

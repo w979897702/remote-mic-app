@@ -136,13 +136,13 @@ By default, SayAll shows both its Dock and menu bar icons at launch.
 - Click the Dock icon to open Settings.
 - Left-click or right-click the menu bar icon to show the same status menu.
 - Open the menu to see the remote’s battery level below the connection status. When several remotes are connected, the menu identifies each reading by name.
-- Choose **Open Main Window…** at the top to open or activate the main window. Connection status, reconnect, logs, About, version, update, GitHub, language, and Quit actions remain below it.
+- Choose **Open Main Window…** at the top to open or activate the main window. Connection status, reconnect, logs, About, version, GitHub, language, and Quit actions remain below it.
 
-SayAll opens its main window by default on ordinary launches. The **About** page at the bottom of the Settings sidebar provides version, update, version history, glossary, GitHub, language, Dock display, and launch controls. Turn off **Open main window at launch** to start in the background. SayAll still opens the main window after an update or when both icons are disabled. Turn off **Show app icon in the Dock** to hide the icon after closing the main window. Reopen the window from the menu bar to show the Dock icon again. macOS manages icons pinned in the Dock.
+SayAll opens its main window by default on ordinary launches. The **About** page at the bottom of the Settings sidebar provides version, GitHub, language, Dock display, and launch controls. Turn off **Open main window at launch** to start in the background. SayAll still opens the main window after an update or when both icons are disabled. Turn off **Show app icon in the Dock** to hide the icon after closing the main window. Reopen the window from the menu bar to show the Dock icon again. macOS manages icons pinned in the Dock.
 
 **App Language** displays **System Default**, **简体中文**, and **English** together. The settings window, status text, menu, and built-in help follow the selection. System permission prompts and third-party panels continue to use the language selected by macOS when they are next opened.
 
-The app checks for updates once per day and asks before installing a newer version; it does not silently download or install updates. **Check for Updates…** is available from both the About page and the right-click menu. **Check for pre-release updates** on the About page is off by default; when enabled, automatic and manual checks also include the latest GitHub pre-release candidate. Sparkle updates the app bundle only; the compatible microphone driver is managed by the standalone Installer PKG. If an older installation still uses the Remote Mic.app or 无线麦.app path, an in-app update keeps that existing path. Run a new Installer PKG once to migrate it to the canonical SayAll.app filename.
+This build does not check for or install app updates. The About page shows the installed version and build number.
 
 ## Use voice input
 

@@ -6,10 +6,7 @@ struct RemoteMicRootView: View {
     /// AppKit 菜单与 ⌘1–⌘9 的导航桥，由 AppDelegate 持有并注入。
     @ObservedObject private var settingsNavigation: SettingsNavigationStore
     @ObservedObject private var settings: AppSettings
-    @ObservedObject private var updateInformation: UpdateInformationStore
     @ObservedObject private var hardwareAnnouncements: HardwareAnnouncementStore
-    let checkForUpdates: () -> Void
-    let refreshUpdateInformation: () -> Void
     let setDockIconVisible: (Bool) -> Void
     let setStatusBarIconVisible: (Bool) -> Void
     let syncEntryPointVisibility: () -> Void
@@ -19,10 +16,7 @@ struct RemoteMicRootView: View {
         model: BridgeAppModel,
         buttonProfileImportRequests: ButtonProfileImportRequestStore = ButtonProfileImportRequestStore(),
         settingsNavigation: SettingsNavigationStore = SettingsNavigationStore(),
-        updateInformation: UpdateInformationStore,
         hardwareAnnouncements: HardwareAnnouncementStore = HardwareAnnouncementStore(),
-        checkForUpdates: @escaping () -> Void,
-        refreshUpdateInformation: @escaping () -> Void,
         setDockIconVisible: @escaping (Bool) -> Void,
         setStatusBarIconVisible: @escaping (Bool) -> Void,
         syncEntryPointVisibility: @escaping () -> Void,
@@ -32,10 +26,7 @@ struct RemoteMicRootView: View {
         self.buttonProfileImportRequests = buttonProfileImportRequests
         self.settingsNavigation = settingsNavigation
         settings = model.settings
-        self.updateInformation = updateInformation
         self.hardwareAnnouncements = hardwareAnnouncements
-        self.checkForUpdates = checkForUpdates
-        self.refreshUpdateInformation = refreshUpdateInformation
         self.setDockIconVisible = setDockIconVisible
         self.setStatusBarIconVisible = setStatusBarIconVisible
         self.syncEntryPointVisibility = syncEntryPointVisibility
@@ -49,10 +40,7 @@ struct RemoteMicRootView: View {
                     model: model,
                     buttonProfileImportRequests: buttonProfileImportRequests,
                     settingsNavigation: settingsNavigation,
-                    updateInformation: updateInformation,
                     hardwareAnnouncements: hardwareAnnouncements,
-                    checkForUpdates: checkForUpdates,
-                    refreshUpdateInformation: refreshUpdateInformation,
                     setDockIconVisible: setDockIconVisible,
                     setStatusBarIconVisible: setStatusBarIconVisible,
                     syncEntryPointVisibility: syncEntryPointVisibility,

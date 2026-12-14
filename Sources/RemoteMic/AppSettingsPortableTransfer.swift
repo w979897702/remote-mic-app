@@ -132,8 +132,7 @@ extension AppSettings {
         p.shortcuts = Dictionary(grouping: p.shortcuts, by: \.id).values.compactMap(\.first).sorted { $0.id < $1.id }
         if !groups.isEmpty {
             p.hostSettings = .init(general: groups.contains("general") ? .init(applicationLanguage: applicationLanguage.rawValue, appIconIdentifier: appIconIdentifier.rawValue,
-                showDockIcon: showDockIcon,showStatusBarIcon: showStatusBarIcon,openMainWindowAtLaunch: openMainWindowAtLaunch,
-                checksForPreReleaseUpdates: checksForPreReleaseUpdates) : nil,
+                showDockIcon: showDockIcon,showStatusBarIcon: showStatusBarIcon,openMainWindowAtLaunch: openMainWindowAtLaunch) : nil,
                 audio: groups.contains("audio") ? .init(gainDB: gainDB) : nil,
                 voice: groups.contains("voice") ? .init(voiceKeyMode: voiceKeyMode.rawValue,voiceFnTapModeEnabled: voiceFnTapModeEnabled) : nil,
                 mappings: groups.contains("mappings") ? .init(remoteModel: Self.portableRemoteModel(selectedRemoteProfile?.model),customMappingEnabled: customMappingEnabled,
@@ -209,7 +208,7 @@ extension AppSettings {
         if let g = p.hostSettings?.general {
             c["applicationLanguage"] = g.applicationLanguage; c["appIconIdentifier"] = g.appIconIdentifier
             c["showDockIcon"] = g.showDockIcon; c["showStatusBarIcon"] = g.showStatusBarIcon
-            c["openMainWindowAtLaunch"] = g.openMainWindowAtLaunch; c["checksForPreReleaseUpdates"] = g.checksForPreReleaseUpdates
+            c["openMainWindowAtLaunch"] = g.openMainWindowAtLaunch
         }
         if let a = p.hostSettings?.audio { c["gainDB"] = a.gainDB }
         if let v = p.hostSettings?.voice { c["voiceKeyMode"] = v.voiceKeyMode; c["voiceFnTapModeEnabled"] = v.voiceFnTapModeEnabled }

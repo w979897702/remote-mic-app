@@ -587,7 +587,6 @@ DEFAULT_SCRATCH_PATH="/private/tmp/remote-mic-swiftpm/$VERSION-$BUILD/$RELEASE_V
 DEFAULT_CACHE_PATH="/private/tmp/remote-mic-swiftpm-cache/$VERSION-$BUILD/$RELEASE_VARIANT-$SCRATCH_FLAVOR"
 BUILD_SCRATCH_PATH="${REMOTE_MIC_BUILD_SCRATCH_PATH:-$DEFAULT_SCRATCH_PATH}"
 BUILD_CACHE_PATH="${REMOTE_MIC_BUILD_CACHE_PATH:-$DEFAULT_CACHE_PATH}"
-SPARKLE_FRAMEWORK="$BUILD_SCRATCH_PATH/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework"
 
 run_release_stage app-swift-build "$RELEASE_SWIFT_BUILD_TIMEOUT_SECONDS" \
   xcrun swift build \
@@ -664,7 +663,6 @@ if [[ -e "$APP_DIR" ]]; then
   print "PREVIOUS APP MOVED TO TRASH: $TRASH_DESTINATION"
 fi
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Helpers" "$APP_DIR/Contents/Resources"
-test -d "$SPARKLE_FRAMEWORK"
 test -x "$MCP_HELPER_PATH"
 if [[ "$SAYALL_SIRI_REMOTE_INCLUDED" == "true" ]]; then
   test -x "$APPLE_REMOTE_AUDIO_HELPER_PATH"
@@ -784,8 +782,6 @@ plutil -insert SayAllChromecastIncluded -bool "$SAYALL_CHROMECAST_INCLUDED" \
 if [[ "$RELEASE_VARIANT" == "intel" ]]; then
   plutil -replace LSMinimumSystemVersion -string "$RELEASE_MIN_SYSTEM_VERSION" \
     "$APP_DIR/Contents/Info.plist"
-  plutil -replace SUFeedURL -string "$RELEASE_FEED_URL" \
-    "$APP_DIR/Contents/Info.plist"
 fi
 if [[ -n "${REMOTE_WEB_RELAY_URL:-}" ]]; then
   plutil -remove RemoteWebRelayURL "$APP_DIR/Contents/Info.plist" 2>/dev/null || true
@@ -847,21 +843,6 @@ if [[ "$SAYALL_SIRI_REMOTE_INCLUDED" == "true" ]]; then
     print -u2 "Apple Remote audio helper requires a compatible libopus; run scripts/build-apple-remote-opus.sh or set SAYALL_OPUS_LIBRARY"
     exit 1
   fi
-fi
-ditto --norsrc --noextattr --noqtn --noacl \
-  "$SPARKLE_FRAMEWORK" "$APP_DIR/Contents/Frameworks/Sparkle.framework"
-if [[ "$RELEASE_VARIANT" == "intel" ]]; then
-  for sparkle_binary in \
-    "$APP_DIR/Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle" \
-    "$APP_DIR/Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate" \
-    "$APP_DIR/Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app/Contents/MacOS/Updater" \
-    "$APP_DIR/Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices/Installer.xpc/Contents/MacOS/Installer" \
-    "$APP_DIR/Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices/Downloader.xpc/Contents/MacOS/Downloader"; do
-    thin_binary="$sparkle_binary.thin"
-    /usr/bin/lipo "$sparkle_binary" -thin "$RELEASE_ARCH" -output "$thin_binary"
-    /bin/chmod 755 "$thin_binary"
-    /bin/mv "$thin_binary" "$sparkle_binary"
-  done
 fi
 ditto --norsrc --noextattr --noqtn --noacl \
   "$ROOT/LICENSE.md" "$APP_DIR/Contents/Resources/LICENSE.md"
@@ -958,9 +939,8 @@ if [[ "$SAYALL_BUTTON_PROFILES_INCLUDED" == "true" &&
     "$SAYALL_COMMON_PHRASES_RESOURCE_BUNDLE" \
     "$APP_DIR/Contents/Resources/SayAllCommonPhrases_SayAllCommonPhrases.bundle"
 fi
-SPARKLE_VERSION_DIR="$APP_DIR/Contents/Frameworks/Sparkle.framework/Versions/B"
 if [[ "$SIGNING_IDENTITY" != "-" ]]; then
-  run_release_stage app-codesign-installer-xpc "$RELEASE_CODESIGN_TIMEOUT_SECONDS" \
+  run_release_stage app-codesign-mcp "$RELEASE_CODESIGN_TIMEOUT_SECONDS" \
     codesign \
       --force \
       --options runtime \
@@ -993,41 +973,6 @@ if [[ "$SIGNING_IDENTITY" != "-" ]]; then
       --sign "$SIGNING_IDENTITY" \
       "$APP_DIR/Contents/Frameworks/libopus.0.dylib"
   fi
-  codesign \
-    --force \
-    --options runtime \
-    --timestamp \
-    --sign "$SIGNING_IDENTITY" \
-    "$SPARKLE_VERSION_DIR/XPCServices/Installer.xpc"
-  run_release_stage app-codesign-downloader-xpc "$RELEASE_CODESIGN_TIMEOUT_SECONDS" \
-    codesign \
-    --force \
-    --options runtime \
-    --timestamp \
-    --preserve-metadata=entitlements \
-    --sign "$SIGNING_IDENTITY" \
-    "$SPARKLE_VERSION_DIR/XPCServices/Downloader.xpc"
-  run_release_stage app-codesign-autoupdate "$RELEASE_CODESIGN_TIMEOUT_SECONDS" \
-    codesign \
-    --force \
-    --options runtime \
-    --timestamp \
-    --sign "$SIGNING_IDENTITY" \
-    "$SPARKLE_VERSION_DIR/Autoupdate"
-  run_release_stage app-codesign-updater "$RELEASE_CODESIGN_TIMEOUT_SECONDS" \
-    codesign \
-    --force \
-    --options runtime \
-    --timestamp \
-    --sign "$SIGNING_IDENTITY" \
-    "$SPARKLE_VERSION_DIR/Updater.app"
-  run_release_stage app-codesign-sparkle-framework "$RELEASE_CODESIGN_TIMEOUT_SECONDS" \
-    codesign \
-    --force \
-    --options runtime \
-    --timestamp \
-    --sign "$SIGNING_IDENTITY" \
-    "$APP_DIR/Contents/Frameworks/Sparkle.framework"
   run_release_stage app-codesign-main "$RELEASE_CODESIGN_TIMEOUT_SECONDS" \
     codesign \
     --force \
@@ -1067,32 +1012,6 @@ if [[ "$SIGNING_IDENTITY" == "-" ]]; then
       --sign - \
       "$APP_DIR/Contents/Frameworks/libopus.0.dylib"
   fi
-  codesign \
-    --force \
-    --timestamp=none \
-    --sign - \
-    "$SPARKLE_VERSION_DIR/XPCServices/Installer.xpc"
-  codesign \
-    --force \
-    --timestamp=none \
-    --preserve-metadata=entitlements \
-    --sign - \
-    "$SPARKLE_VERSION_DIR/XPCServices/Downloader.xpc"
-  codesign \
-    --force \
-    --timestamp=none \
-    --sign - \
-    "$SPARKLE_VERSION_DIR/Autoupdate"
-  codesign \
-    --force \
-    --timestamp=none \
-    --sign - \
-    "$SPARKLE_VERSION_DIR/Updater.app"
-  codesign \
-    --force \
-    --timestamp=none \
-    --sign - \
-    "$APP_DIR/Contents/Frameworks/Sparkle.framework"
   codesign \
     --force \
     --timestamp=none \

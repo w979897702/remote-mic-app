@@ -263,17 +263,6 @@ enum SettingsPageBehavior {
         requestedSection == .permissions ? .about : requestedSection
     }
 
-    static func showsUpdateBadge(
-        for section: SettingsSection,
-        hasUnseenUpdate: Bool
-    ) -> Bool {
-        section == .about && hasUnseenUpdate
-    }
-
-    static func marksUpdateAsSeen(whenSelecting section: SettingsSection) -> Bool {
-        section == .about
-    }
-
     static func sidebarAccountTitle(accountDisplayName: String?, loginTitle: String) -> String {
         guard let accountDisplayName else { return loginTitle }
         let title = accountDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -616,13 +605,10 @@ struct SettingsView: View {
     @ObservedObject private var settingsNavigation: SettingsNavigationStore
     @ObservedObject private var membershipFeature: MembershipFeatureIntegration
     @ObservedObject private var loginItemService: LoginItemService
-    @ObservedObject private var updateInformation: UpdateInformationStore
     @ObservedObject private var hardwareAnnouncements: HardwareAnnouncementStore
     @EnvironmentObject private var localization: LocalizationStore
     @Environment(\.colorScheme) private var colorScheme
 
-    private let checkForUpdates: () -> Void
-    private let refreshUpdateInformation: () -> Void
     private let setDockIconVisible: (Bool) -> Void
     private let setStatusBarIconVisible: (Bool) -> Void
     private let syncEntryPointVisibility: () -> Void
@@ -688,10 +674,7 @@ struct SettingsView: View {
         model: BridgeAppModel,
         buttonProfileImportRequests: ButtonProfileImportRequestStore = ButtonProfileImportRequestStore(),
         settingsNavigation: SettingsNavigationStore = SettingsNavigationStore(),
-        updateInformation: UpdateInformationStore,
         hardwareAnnouncements: HardwareAnnouncementStore = HardwareAnnouncementStore(),
-        checkForUpdates: @escaping () -> Void = {},
-        refreshUpdateInformation: @escaping () -> Void = {},
         setDockIconVisible: @escaping (Bool) -> Void = { _ in },
         setStatusBarIconVisible: @escaping (Bool) -> Void = { _ in },
         syncEntryPointVisibility: @escaping () -> Void = {},
@@ -744,10 +727,7 @@ struct SettingsView: View {
             }
         }
         loginItemService = model.loginItemService
-        self.updateInformation = updateInformation
         self.hardwareAnnouncements = hardwareAnnouncements
-        self.checkForUpdates = checkForUpdates
-        self.refreshUpdateInformation = refreshUpdateInformation
         self.setDockIconVisible = setDockIconVisible
         self.setStatusBarIconVisible = setStatusBarIconVisible
         self.syncEntryPointVisibility = syncEntryPointVisibility
@@ -820,7 +800,7 @@ struct SettingsView: View {
         .onReceive(settingsNavigation.$requestedSection) { section in
             guard let section else { return }
             // 复用既有方法，保留「标记更新已读」等副作用；不绕过 selectedSection 的写入路径。
-            selectSidebarSection(section)
+            selectedSection = section
             settingsNavigation.consumeRequestedSection()
         }
         .onChange(of: visibleSections) { sections in
@@ -936,10 +916,7 @@ struct SettingsView: View {
             SettingsPageBehavior.sidebarTextWidth(
                 sidebarTitleString(section),
                 size: SettingsPageBehavior.sidebarRowFontSize
-            ) + (SettingsPageBehavior.showsUpdateBadge(
-                for: section,
-                hasUnseenUpdate: updateInformation.hasUnseenUpdate
-            ) ? 12 : 0)
+            )
         }
         return SettingsPageBehavior.sidebarWidth(
             headerTitleWidth: SettingsPageBehavior.sidebarHeaderTextWidth("SayAll"),
@@ -1032,15 +1009,11 @@ struct SettingsView: View {
     private func sidebarButton(_ section: SettingsSection) -> some View {
         let isSelected = (selectedSection == .commonPhrases ? .mapping : selectedSection) == section
         return Button {
-            selectSidebarSection(section)
+            selectedSection = section
         } label: {
             SettingsSidebarRow(
                 title: sidebarTitle(section),
-                systemImage: sectionSystemImage(section),
-                showsUpdateBadge: SettingsPageBehavior.showsUpdateBadge(
-                    for: section,
-                    hasUnseenUpdate: updateInformation.hasUnseenUpdate
-                )
+                systemImage: sectionSystemImage(section)
             )
             .background {
                 RoundedRectangle(cornerRadius: 7)
@@ -1053,12 +1026,6 @@ struct SettingsView: View {
         .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
         .padding(.horizontal, 6)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .accessibilityValue(
-            SettingsPageBehavior.showsUpdateBadge(
-                for: section,
-                hasUnseenUpdate: updateInformation.hasUnseenUpdate
-            ) ? Text("settings.update_badge.accessibility_value") : Text("")
-        )
     }
 
     private func sidebarTitle(_ section: SettingsSection) -> Text {
@@ -1073,13 +1040,6 @@ struct SettingsView: View {
             return Text(sectionTitle(section))
         }
         return Text(section.title)
-    }
-
-    private func selectSidebarSection(_ section: SettingsSection) {
-        selectedSection = section
-        if SettingsPageBehavior.marksUpdateAsSeen(whenSelecting: section) {
-            updateInformation.markAvailableUpdateSeen()
-        }
     }
 
     @ViewBuilder
@@ -6689,7 +6649,7 @@ struct SettingsView: View {
             CompatibilityGlassContainer(spacing: 0) {
                 VStack(spacing: 0) {
                     Group {
-                        HStack(alignment: .top, spacing: 28) {
+                        HStack(spacing: 28) {
                             VStack(alignment: .leading, spacing: 8) {
                                 Image(nsImage: appIconCatalog.image(
                                     for: settings.appIconIdentifier
@@ -6708,63 +6668,17 @@ struct SettingsView: View {
 
                             Divider()
 
-                            VStack(alignment: .leading, spacing: 12) {
-                                HStack(spacing: 8) {
-                                    Text("about.version.current")
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(.secondary)
-                                    Button(action: revealPrivateEnrollmentIfNeeded) {
-                                        Text(currentVersionWithBuild)
-                                            .font(.system(size: 13, weight: .medium))
-                                            .monospacedDigit()
-                                    }
-                                    .buttonStyle(.plain)
-                                    .contentShape(Rectangle())
-                                    if case .available = updateInformation.state {
-                                        StatusPill(
-                                            text: localization.text("about.version.available"),
-                                            tint: .green
-                                        )
-                                    }
-                                    Spacer(minLength: 8)
-                                }
-
-                                HStack(spacing: 12) {
-                                    Button(action: checkForUpdates) {
-                                        Label(
-                                            "menu.check_for_updates",
-                                            systemImage: "arrow.triangle.2.circlepath"
-                                        )
-                                    }
-                                    .compatibilityButtonStyle(.standard)
-                                    .fixedSize(horizontal: true, vertical: false)
-
-                                    Spacer(minLength: 12)
-
-                                    Toggle(
-                                        "about.version.check_prerelease",
-                                        isOn: $settings.checksForPreReleaseUpdates
-                                    )
-                                    .toggleStyle(.switch)
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("about.version.current")
                                     .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                                Button(action: revealPrivateEnrollmentIfNeeded) {
+                                    Text(currentVersionWithBuild)
+                                        .font(.system(size: 13, weight: .medium))
+                                        .monospacedDigit()
                                 }
-
-                                Divider()
-
-                                updateInformationContent
-                                if case let .available(update) = updateInformation.state {
-                                    HStack {
-                                        Spacer()
-                                        Button(action: checkForUpdates) {
-                                            Text(String(
-                                                format: localization.text("about.version.update_to"),
-                                                locale: localization.locale,
-                                                arguments: [update.displayVersion]
-                                            ))
-                                        }
-                                        .compatibilityButtonStyle(.prominent)
-                                    }
-                                }
+                                .buttonStyle(.plain)
+                                .contentShape(Rectangle())
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
@@ -7026,11 +6940,6 @@ struct SettingsView: View {
         }
         .onAppear {
             hardwareAnnouncements.refresh()
-            guard !SettingsVisualRenderingPolicy.isScreenshotHarness else { return }
-            guard UpdateCheckPolicy(
-                checksForPreReleaseUpdates: settings.checksForPreReleaseUpdates
-            ).refreshesAboutInformationOnAppear else { return }
-            refreshUpdateInformation()
         }
     }
 
@@ -7148,67 +7057,6 @@ struct SettingsView: View {
         case .buttonProfiles: macroFeature.buttonProfilesSectionSystemImage
         case .membership: membershipFeature.sectionSystemImage
         default: supplementalPages.first { SettingsSection.supplemental($0.id) == section }?.systemImage ?? section.systemImage
-        }
-    }
-
-    @ViewBuilder
-    private var updateInformationContent: some View {
-        switch updateInformation.state {
-        case .idle:
-            Text("about.version.information_title")
-                .font(.headline)
-            Text("about.version.information_idle")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-        case .checking:
-            Text("about.version.information_title")
-                .font(.headline)
-            HStack(spacing: 10) {
-                ProgressView()
-                    .controlSize(.small)
-                Text("about.version.checking")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-            }
-        case .upToDate:
-            Label("about.version.up_to_date", systemImage: "checkmark.circle.fill")
-                .font(.headline)
-                .foregroundStyle(.green)
-            Text("about.version.up_to_date_description")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-        case .unavailable:
-            Label("about.version.information_unavailable", systemImage: "wifi.exclamationmark")
-                .font(.headline)
-                .foregroundStyle(.orange)
-            Text("about.version.information_unavailable_description")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-        case let .available(update):
-            Text(String(
-                format: localization.text("about.version.release_notes_title"),
-                locale: localization.locale,
-                arguments: [update.displayVersion]
-            ))
-            .font(.headline)
-
-            if update.releaseNotes.isEmpty {
-                Text("about.version.release_notes_unavailable")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-            } else {
-                ForEach(Array(update.releaseNotes.enumerated()), id: \.offset) { index, note in
-                    HStack(alignment: .top, spacing: 6) {
-                        Text("\(index + 1)")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 18, alignment: .trailing)
-                        Text(note)
-                            .font(.system(size: 12))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
         }
     }
 

@@ -450,7 +450,6 @@ struct ConfigurationImportValidationTests {
             "buttonApplicationProfileIDs",
             "customApplicationProfiles",
             "openMainWindowAtLaunch",
-            "checksForPreReleaseUpdates",
             "experimentalContinuousRecordingEnabled",
             "voiceFnTapModeEnabled",
             "voiceKeyMode",

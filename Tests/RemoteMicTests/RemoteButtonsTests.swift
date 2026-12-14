@@ -4283,20 +4283,17 @@ struct RemoteButtonsTests {
         #expect(AppSettings(defaults: defaults).trustedPhoneIdentityFingerprints.isEmpty)
     }
 
-    @Test func updateAndLaunchPreferencesPersistAndImportCompatibly() throws {
+    @Test func launchPreferencesPersistAndImportCompatibly() throws {
         let sourceSuiteName = "RemoteMicTests.\(UUID().uuidString)"
         let sourceDefaults = try #require(UserDefaults(suiteName: sourceSuiteName))
         defer { sourceDefaults.removePersistentDomain(forName: sourceSuiteName) }
         let sourceSettings = AppSettings(defaults: sourceDefaults)
         #expect(sourceSettings.openMainWindowAtLaunch)
         #expect(sourceSettings.showStatusBarIcon)
-        #expect(!sourceSettings.checksForPreReleaseUpdates)
         sourceSettings.openMainWindowAtLaunch = false
         sourceSettings.showStatusBarIcon = false
-        sourceSettings.checksForPreReleaseUpdates = true
         #expect(!AppSettings(defaults: sourceDefaults).openMainWindowAtLaunch)
         #expect(!AppSettings(defaults: sourceDefaults).showStatusBarIcon)
-        #expect(AppSettings(defaults: sourceDefaults).checksForPreReleaseUpdates)
 
         let exportedData = try sourceSettings.exportedConfigurationData()
         let targetSuiteName = "RemoteMicTests.\(UUID().uuidString)"
@@ -4306,23 +4303,20 @@ struct RemoteButtonsTests {
         try targetSettings.importConfiguration(from: exportedData)
         #expect(!targetSettings.openMainWindowAtLaunch)
         #expect(!targetSettings.showStatusBarIcon)
-        #expect(targetSettings.checksForPreReleaseUpdates)
 
         var legacyObject = try #require(
             JSONSerialization.jsonObject(with: exportedData) as? [String: Any]
         )
         legacyObject.removeValue(forKey: "openMainWindowAtLaunch")
         legacyObject.removeValue(forKey: "showStatusBarIcon")
-        legacyObject.removeValue(forKey: "checksForPreReleaseUpdates")
+        legacyObject["checksForPreReleaseUpdates"] = true
         targetSettings.openMainWindowAtLaunch = true
         targetSettings.showStatusBarIcon = true
-        targetSettings.checksForPreReleaseUpdates = false
         try targetSettings.importConfiguration(
             from: try JSONSerialization.data(withJSONObject: legacyObject)
         )
         #expect(targetSettings.openMainWindowAtLaunch)
         #expect(targetSettings.showStatusBarIcon)
-        #expect(!targetSettings.checksForPreReleaseUpdates)
     }
 
     @Test func localUsageStatisticsSeparatesTodayWeekAndTotalAndPersists() throws {
@@ -4994,27 +4988,6 @@ struct RemoteButtonsTests {
             trigger: .singleClick
         ).applicationProfileID == nil)
         #expect(restored.customApplicationProfile(id: profile.id) == profile)
-    }
-
-    @Test func preReleaseUpdateFeedUsesTheCloudflarePreviewChannel() {
-        let selection = UpdateFeedSelection(
-            stableFeedURLString: "https://download.sayall.app/mac/channels/stable/appcast.xml"
-        )
-
-        #expect(selection.feedURLString(checksForPreReleaseUpdates: true)
-            == "https://download.sayall.app/mac/channels/preview/appcast.xml")
-        #expect(selection.feedURLString(checksForPreReleaseUpdates: false)
-            == "https://download.sayall.app/mac/channels/stable/appcast.xml")
-    }
-
-    @Test func intelUpdateSelectionUsesTheIntelAppcastNameForPreReleaseResolution() {
-        let selection = UpdateFeedSelection(
-            stableFeedURLString: "https://download.sayall.app/mac/channels/stable/appcast-intel.xml"
-        )
-
-        #expect(selection.appcastAssetName == "appcast-intel.xml")
-        #expect(selection.feedURLString(checksForPreReleaseUpdates: true)
-            == "https://download.sayall.app/mac/channels/preview/appcast-intel.xml")
     }
 
     @Test func secondaryTriggerActionsPersistAndResetWithoutChangingSingleClick() throws {

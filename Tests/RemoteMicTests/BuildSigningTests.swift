@@ -164,11 +164,6 @@ struct BuildSigningTests {
         #expect(source.contains("SIGNING_IDENTITY=\"${CODE_SIGN_IDENTITY:--}\""))
         #expect(source.contains("if [[ \"$SIGNING_IDENTITY\" == \"-\" ]]; then"))
         #expect(source.contains("designated => identifier"))
-        #expect(source.contains("XPCServices/Installer.xpc"))
-        #expect(source.contains("XPCServices/Downloader.xpc"))
-        #expect(source.contains("--preserve-metadata=entitlements"))
-        #expect(source.contains("$SPARKLE_VERSION_DIR/Autoupdate"))
-        #expect(source.contains("$SPARKLE_VERSION_DIR/Updater.app"))
         #expect(source.contains("Contents/Helpers/SayAllMCP"))
         #expect(source.contains("$MCP_HELPER_PATH"))
         #expect(!source.contains("security find-identity -p codesigning -v"))
@@ -269,8 +264,8 @@ struct BuildSigningTests {
         // Execute the production verifier block. Missing-key plutil errors go to
         // stdout on macOS, so exit status, not output content, defines presence.
         let start = try #require(verifySource.range(of:
-            "test -n \"$(plutil -extract SUPublicEDKey raw -o - \"$PLIST\")\"\n"
-        )).upperBound
+            "if plutil -type SayAllDiagnosticPublicKey"
+        )).lowerBound
         let end = try #require(verifySource.range(of: "SAYALL_AI_INCLUDED=\"")).lowerBound
         let block = String(verifySource[start..<end])
         let validKey = Data(repeating: 7, count: 32).base64EncodedString()
@@ -395,10 +390,7 @@ struct BuildSigningTests {
             contentsOf: root.appendingPathComponent("Package.swift"),
             encoding: .utf8
         )
-        let resolvedSource = try String(
-            contentsOf: root.appendingPathComponent("Package.resolved"),
-            encoding: .utf8
-        )
+        let resolvedURL = root.appendingPathComponent("Package.resolved")
         let buildSource = try String(
             contentsOf: root.appendingPathComponent("scripts/build-app.sh"),
             encoding: .utf8
@@ -419,7 +411,10 @@ struct BuildSigningTests {
         #expect(!packageSource.contains("ssh://git@github.com/GetSayAll/sayall-private-platform.git"))
         #expect(!packageSource.contains("ssh://git@github.com/GetSayAll/sayall-ai.git"))
         #expect(!packageSource.contains("https://github.com/GetSayAll/sayall-mac-remote.git"))
-        #expect(!resolvedSource.contains("sayall-mac-remote"))
+        if FileManager.default.fileExists(atPath: resolvedURL.path) {
+            let resolvedSource = try String(contentsOf: resolvedURL, encoding: .utf8)
+            #expect(!resolvedSource.contains("sayall-mac-remote"))
+        }
         #expect(buildSource.contains("REQUIRE_SAYALL_MAC_REMOTE_PACKAGE"))
         #expect(buildSource.contains("A SayAll Mac remote package is required for this build"))
         #expect(workflowSource.contains(
@@ -689,23 +684,6 @@ struct BuildSigningTests {
         #expect(prepareSource.contains("SayAllButtonProfiles_SayAllButtonProfiles.bundle.zip"))
         #expect(prepareSource.contains("MinimumOSVersion"))
         #expect(!prepareSource.contains("rm -rf"))
-    }
-
-    @Test func unavailablePreReleaseFeedDoesNotPresentACustomErrorAlert() throws {
-        let root = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let source = try String(
-            contentsOf: root.appendingPathComponent("Sources/RemoteMic/RemoteMicApp.swift"),
-            encoding: .utf8
-        )
-
-        #expect(source.contains("source=cloudflare_channel"))
-        #expect(source.contains(#"source=\(testFeed == nil ? "cloudflare_channel" : "ui_test")"#))
-        #expect(source.contains("user_alert=false"))
-        #expect(!source.contains("api.github.com/repos/HD838A/remote-mic-app/releases"))
-        #expect(!source.contains("showPreReleaseFeedUnavailableAlert"))
     }
 
     @Test func mainControlledPreviewFlowUsesSingleImmutableStagingArtifact() throws {
