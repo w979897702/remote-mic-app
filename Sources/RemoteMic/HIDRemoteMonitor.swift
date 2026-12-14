@@ -54,6 +54,117 @@ enum HIDReportClock {
     }
 }
 
+enum HIDReportCallbackPath {
+    case manager
+    case device
+    case simulated
+
+    var logName: String {
+        switch self {
+        case .manager: "manager"
+        case .device: "device"
+        case .simulated: "simulated"
+        }
+    }
+}
+
+struct HIDReportDeduplicationKey: Equatable {
+    let devicePointer: UInt
+    let reportID: UInt32
+    let data: Data
+}
+
+/// macOS 27 会同时投递 manager 与 device 两条回调。只要其中一个通道还能工作，
+/// 就必须让同一份物理报告只执行一次。这里按“实际到达的报告”去重，而不是按
+/// “回调是否注册”去重；注册成功但不再投递时，另一条通道仍可继续工作。
+struct HIDReportDeduplicationCache {
+    struct Entry {
+        let key: HIDReportDeduplicationKey
+        let timestampNanoseconds: UInt64
+    }
+
+    static let duplicateWindowNanoseconds: UInt64 = 50_000_000
+    private static let retentionNanoseconds: UInt64 = 250_000_000
+    private static let maximumEntries = 8
+
+    private(set) var entries: [Entry] = []
+
+    mutating func shouldDrop(
+        key: HIDReportDeduplicationKey,
+        timestampNanoseconds: UInt64
+    ) -> Bool {
+        entries.removeAll {
+            Self.distance($0.timestampNanoseconds, timestampNanoseconds) > Self.retentionNanoseconds
+        }
+        if entries.contains(where: {
+            $0.key == key &&
+                Self.distance($0.timestampNanoseconds, timestampNanoseconds) <=
+                    Self.duplicateWindowNanoseconds
+        }) {
+            return true
+        }
+        entries.append(Entry(key: key, timestampNanoseconds: timestampNanoseconds))
+        if entries.count > Self.maximumEntries {
+            entries.removeFirst(entries.count - Self.maximumEntries)
+        }
+        return false
+    }
+
+    private static func distance(_ lhs: UInt64, _ rhs: UInt64) -> UInt64 {
+        lhs >= rhs ? lhs - rhs : rhs - lhs
+    }
+}
+
+private func processHIDReportCallback(
+    context: UnsafeMutableRawPointer?,
+    result: IOReturn,
+    sender: UnsafeMutableRawPointer?,
+    reportID: UInt32,
+    report: UnsafeMutablePointer<UInt8>,
+    reportLength: CFIndex,
+    timeStamp: UInt64,
+    path: HIDReportCallbackPath
+) {
+    guard let context else { return }
+    let monitor = Unmanaged<HIDRemoteMonitor>.fromOpaque(context).takeUnretainedValue()
+    guard result == kIOReturnSuccess else {
+        monitor.reportCallbackRejected(
+            reason: "io_error",
+            result: result,
+            reportLength: reportLength,
+            path: path
+        )
+        return
+    }
+    guard let sender else {
+        monitor.reportCallbackRejected(
+            reason: "missing_sender",
+            result: result,
+            reportLength: reportLength,
+            path: path
+        )
+        return
+    }
+    guard reportLength > 0 else {
+        monitor.reportCallbackRejected(
+            reason: "empty_report",
+            result: result,
+            reportLength: reportLength,
+            path: path
+        )
+        return
+    }
+    let device = Unmanaged<IOHIDDevice>.fromOpaque(sender).takeUnretainedValue()
+    let data = Data(bytes: report, count: reportLength)
+    monitor.handleReport(
+        from: device,
+        reportID: reportID,
+        data: data,
+        timestampNanoseconds: HIDReportClock.uptimeNanoseconds(fromMachTime: timeStamp),
+        path: path
+    )
+}
+
 private func hidInputReportWithTimeStamp(
     context: UnsafeMutableRawPointer?,
     result: IOReturn,
@@ -64,27 +175,37 @@ private func hidInputReportWithTimeStamp(
     reportLength: CFIndex,
     timeStamp: UInt64
 ) {
-    guard let context else { return }
-    let monitor = Unmanaged<HIDRemoteMonitor>.fromOpaque(context).takeUnretainedValue()
-    guard result == kIOReturnSuccess else {
-        monitor.reportCallbackRejected(reason: "io_error", result: result, reportLength: reportLength)
-        return
-    }
-    guard let sender else {
-        monitor.reportCallbackRejected(reason: "missing_sender", result: result, reportLength: reportLength)
-        return
-    }
-    guard reportLength > 0 else {
-        monitor.reportCallbackRejected(reason: "empty_report", result: result, reportLength: reportLength)
-        return
-    }
-    let device = Unmanaged<IOHIDDevice>.fromOpaque(sender).takeUnretainedValue()
-    let data = Data(bytes: report, count: reportLength)
-    monitor.handleReport(
-        from: device,
+    processHIDReportCallback(
+        context: context,
+        result: result,
+        sender: sender,
         reportID: reportID,
-        data: data,
-        timestampNanoseconds: HIDReportClock.uptimeNanoseconds(fromMachTime: timeStamp)
+        report: report,
+        reportLength: reportLength,
+        timeStamp: timeStamp,
+        path: .manager
+    )
+}
+
+private func hidDeviceInputReportWithTimeStamp(
+    context: UnsafeMutableRawPointer?,
+    result: IOReturn,
+    sender: UnsafeMutableRawPointer?,
+    type: IOHIDReportType,
+    reportID: UInt32,
+    report: UnsafeMutablePointer<UInt8>,
+    reportLength: CFIndex,
+    timeStamp: UInt64
+) {
+    processHIDReportCallback(
+        context: context,
+        result: result,
+        sender: sender,
+        reportID: reportID,
+        report: report,
+        reportLength: reportLength,
+        timeStamp: timeStamp,
+        path: .device
     )
 }
 
@@ -148,8 +269,39 @@ final class HIDRemoteMonitor {
     private var manager: IOHIDManager?
     private let reportRunLoop = HIDReportRunLoop()
     private var scheduledReportRunLoop: CFRunLoop?
+    private struct DeviceReportRegistration {
+        let device: IOHIDDevice
+        let buffer: UnsafeMutablePointer<UInt8>
+        let length: CFIndex
+    }
+
+    private var deviceReportCallbackRunLoop: CFRunLoop?
+    private var deviceReportRegistrations: [DeviceReportRegistration] = []
+    private var deviceReportPointers = Set<UInt>()
+    private var retiredDeviceReportBuffers: [
+        (buffer: UnsafeMutablePointer<UInt8>, length: CFIndex)
+    ] = []
+    private let deviceReportLock = NSLock()
+    private let reportDeduplicationLock = NSLock()
+    private var reportDeduplicationCache = HIDReportDeduplicationCache()
+    private var pathHealth = HIDReportPathHealth()
+
+    /// macOS 27 can stop delivering manager-level reports after the native key
+    /// mapping is written. Per-device callbacks provide another path, so keep
+    /// both and deduplicate actual deliveries. Do not drop manager reports only
+    /// because a device callback is registered: registration does not prove
+    /// that the callback is still delivering.
+    private var usesDeviceReportCallback: Bool {
+        if #available(macOS 27, *) { return true }
+        return false
+    }
     private var activeDevice: IOHIDDevice?
     private var probedDevices: [IOHIDDevice] = []
+    /// 同一次语音按住的按下与松开必须记在同一个来源档案上。
+    /// 按住期间方向键可能把 monitor 纠正到另一台设备，不能因此把松开记到新档案。
+    private var voicePressProfileID: UUID?
+    private var voicePressActive = false
+
     private(set) var deviceFingerprint: String? {
         didSet { refreshPrearmRouting() }
     }
@@ -241,7 +393,12 @@ final class HIDRemoteMonitor {
     /// 算进相邻边沿的间隔里。
     var onRuntimeButton: ((UUID?, RemoteButton, RemoteButtonPhase, Int) -> Bool)?
     var claimsRuntimeButton: ((UUID?, RemoteButton) -> Bool)?
+    /// 设备已匹配、但原生键映射校验没有通过。绝大多数是 HID 服务尚未枚举出来，
+    /// 重连后重试一次即可；由上层决定重试节奏，监视器本身不排程。
+    var onNativeMappingVerificationFailed: (() -> Void)?
     var onInputReset: ((UUID?) -> Void)?
+    var onVoiceUsageDown: ((UUID?) -> Void)?
+    var onVoiceUsageUp: ((UUID?) -> Void)?
     var onInternalAction: ((UUID?, ButtonAction) -> Void)?
 
     init(
@@ -455,6 +612,7 @@ final class HIDRemoteMonitor {
         IOHIDManagerSetDeviceMatching(manager, matching)
 
         let context = Unmanaged.passUnretained(self).toOpaque()
+        let usesDeviceReportCallback = self.usesDeviceReportCallback
         IOHIDManagerRegisterDeviceMatchingCallback(manager, hidDeviceMatched, context)
         IOHIDManagerRegisterDeviceRemovalCallback(manager, hidDeviceRemoved, context)
         IOHIDManagerRegisterInputReportWithTimeStampCallback(
@@ -473,6 +631,9 @@ final class HIDRemoteMonitor {
             dedicatedReportRunLoop == nil
                 ? "HID REPORT runloop mode=main reason=dedicated_thread_unavailable"
                 : "HID REPORT runloop mode=dedicated thread=sayall.hid.reports"
+        )
+        AppLogger.shared.write(
+            "HID REPORT path=\(usesDeviceReportCallback ? "device+manager" : "manager")"
         )
         IOHIDManagerScheduleWithRunLoop(
             manager,
@@ -533,6 +694,7 @@ final class HIDRemoteMonitor {
         resetInputState()
         nativeKeysNeutralized = false
         if ownsEventSuppressor { eventSuppressor.stop() }
+        unregisterAllDeviceReportCallbacks()
         probedDevices.forEach {
             IOHIDDeviceClose($0, IOOptionBits(kIOHIDOptionsTypeNone))
         }
@@ -553,7 +715,145 @@ final class HIDRemoteMonitor {
             self.manager = nil
         }
         scheduledReportRunLoop = nil
-        reportRunLoop.stop()
+        if reportRunLoop.stop() {
+            releaseRetiredDeviceReportBuffers()
+        }
+    }
+
+    deinit {
+        if reportRunLoop.stop(waitTimeout: 0.5) {
+            releaseRetiredDeviceReportBuffers()
+        }
+    }
+
+    private static func deviceReportPointer(_ device: IOHIDDevice) -> UInt {
+        UInt(bitPattern: Unmanaged.passUnretained(device).toOpaque())
+    }
+
+    /// macOS 27 needs a per-device callback because the manager-level callback
+    /// stops delivering after the native key mapping is written. The manager
+    /// callback remains registered for devices that cannot be opened directly.
+    private func registerDeviceReportCallbackIfNeeded(_ device: IOHIDDevice) {
+        guard usesDeviceReportCallback else { return }
+        let pointer = Self.deviceReportPointer(device)
+        deviceReportLock.lock()
+        guard !deviceReportPointers.contains(pointer) else {
+            deviceReportLock.unlock()
+            return
+        }
+        deviceReportPointers.insert(pointer)
+        let runLoop = deviceReportCallbackRunLoop
+            ?? scheduledReportRunLoop
+            ?? RunLoop.main.getCFRunLoop()
+        deviceReportCallbackRunLoop = runLoop
+        let maxLength = (IOHIDDeviceGetProperty(
+            device,
+            kIOHIDMaxInputReportSizeKey as CFString
+        ) as? NSNumber)?.intValue ?? 4_096
+        let length = CFIndex(max(64, maxLength))
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: Int(length))
+        buffer.initialize(repeating: 0, count: Int(length))
+        IOHIDDeviceRegisterInputReportWithTimeStampCallback(
+            device,
+            buffer,
+            length,
+            hidDeviceInputReportWithTimeStamp,
+            Unmanaged.passUnretained(self).toOpaque()
+        )
+        IOHIDDeviceScheduleWithRunLoop(
+            device,
+            runLoop,
+            CFRunLoopMode.commonModes.rawValue
+        )
+        deviceReportRegistrations.append(
+            DeviceReportRegistration(device: device, buffer: buffer, length: length)
+        )
+        deviceReportLock.unlock()
+        diagnosticLogger("HID REPORT device_callback registered path=device")
+    }
+
+    @discardableResult
+    private func unregisterDeviceReportCallback(_ device: IOHIDDevice) -> Bool {
+        let pointer = Self.deviceReportPointer(device)
+        deviceReportLock.lock()
+        guard let index = deviceReportRegistrations.firstIndex(where: {
+            Self.deviceReportPointer($0.device) == pointer
+        }) else {
+            deviceReportLock.unlock()
+            return false
+        }
+        let registration = deviceReportRegistrations[index]
+        deviceReportLock.unlock()
+        IOHIDDeviceRegisterInputReportWithTimeStampCallback(
+            registration.device,
+            registration.buffer,
+            registration.length,
+            nil,
+            nil
+        )
+        if let runLoop = deviceReportCallbackRunLoop {
+            IOHIDDeviceUnscheduleFromRunLoop(
+                registration.device,
+                runLoop,
+                CFRunLoopMode.commonModes.rawValue
+            )
+        }
+        deviceReportLock.lock()
+        if let currentIndex = deviceReportRegistrations.firstIndex(where: {
+            Self.deviceReportPointer($0.device) == pointer
+        }) {
+            let current = deviceReportRegistrations.remove(at: currentIndex)
+            deviceReportPointers.remove(pointer)
+            // The report thread may still be inside a callback. Keep the
+            // buffer alive until the run loop has stopped.
+            retiredDeviceReportBuffers.append((current.buffer, current.length))
+        }
+        deviceReportLock.unlock()
+        return true
+    }
+
+    private func unregisterAllDeviceReportCallbacks() {
+        deviceReportLock.lock()
+        let registrations = deviceReportRegistrations
+        deviceReportRegistrations.removeAll()
+        deviceReportLock.unlock()
+        for registration in registrations {
+            IOHIDDeviceRegisterInputReportWithTimeStampCallback(
+                registration.device,
+                registration.buffer,
+                registration.length,
+                nil,
+                nil
+            )
+            if let runLoop = deviceReportCallbackRunLoop {
+                IOHIDDeviceUnscheduleFromRunLoop(
+                    registration.device,
+                    runLoop,
+                    CFRunLoopMode.commonModes.rawValue
+                )
+            }
+        }
+        // Keep the device pointers until callbacks are unregistered so a
+        // manager report in flight during shutdown cannot run a second time.
+        deviceReportLock.lock()
+        for registration in registrations {
+            let pointer = Self.deviceReportPointer(registration.device)
+            deviceReportPointers.remove(pointer)
+            retiredDeviceReportBuffers.append((registration.buffer, registration.length))
+        }
+        deviceReportLock.unlock()
+        deviceReportCallbackRunLoop = nil
+    }
+
+    private func releaseRetiredDeviceReportBuffers() {
+        deviceReportLock.lock()
+        let buffers = retiredDeviceReportBuffers
+        retiredDeviceReportBuffers.removeAll()
+        deviceReportLock.unlock()
+        for entry in buffers {
+            entry.buffer.deinitialize(count: Int(entry.length))
+            entry.buffer.deallocate()
+        }
     }
 
     /// 设备匹配回调在 HID 报告线程上执行，设置、界面和状态必须回到主线程。
@@ -606,6 +906,7 @@ final class HIDRemoteMonitor {
 
     private func probeDevice(_ device: IOHIDDevice) {
         guard !probedDevices.contains(where: { CFEqual($0, device) }) else { return }
+        guard prepareNativeKeyMapping() else { return }
         let monitorResult = IOHIDDeviceOpen(device, IOOptionBits(kIOHIDOptionsTypeNone))
         guard monitorResult == kIOReturnSuccess else {
             let karabinerInstalled = karabinerElementsInstalled()
@@ -625,10 +926,7 @@ final class HIDRemoteMonitor {
             diagnosticLogger("HID DEVICE PROBE FAILED monitor=\(monitorResult)")
             return
         }
-        guard prepareNativeKeyMapping() else {
-            IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone))
-            return
-        }
+        registerDeviceReportCallbackIfNeeded(device)
         probedDevices.append(device)
         diagnosticLogger("HID DEVICE probing mode=monitored")
     }
@@ -640,6 +938,7 @@ final class HIDRemoteMonitor {
         guard prepareNativeKeyMapping() else { return false }
         let selectedDevice = probedDevices.remove(at: selectedIndex)
         probedDevices.forEach {
+            unregisterDeviceReportCallback($0)
             IOHIDDeviceClose($0, IOOptionBits(kIOHIDOptionsTypeNone))
         }
         probedDevices.removeAll()
@@ -661,15 +960,18 @@ final class HIDRemoteMonitor {
         fingerprint: String,
         allowManagerFallback: Bool
     ) -> Bool {
+        // Write the key mappings before the device is opened, in the launch order:
+        // voice mapping first, ordinary keys second. After a wake or a reconnect the
+        // HID service is new and starts with an empty effective key map. On Intel the
+        // voice key stayed F5 after wake although the mapping was written again and
+        // read back correct (issue #1294). The launch order is the one that works.
+        guard prepareNativeKeyMapping() else { return false }
         let seizeResult = IOHIDDeviceOpen(
             device,
             IOOptionBits(kIOHIDOptionsTypeSeizeDevice)
         )
         if seizeResult == kIOReturnSuccess {
-            guard prepareNativeKeyMapping() else {
-                IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone))
-                return false
-            }
+            registerDeviceReportCallbackIfNeeded(device)
             activeDevice = device
             deviceFingerprint = fingerprint
             activeDeviceIsSeized = true
@@ -700,11 +1002,8 @@ final class HIDRemoteMonitor {
             return false
         }
 
-        guard prepareNativeKeyMapping() else {
-            if monitorResult == kIOReturnSuccess {
-                IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone))
-            }
-            return false
+        if monitorResult == kIOReturnSuccess {
+            registerDeviceReportCallbackIfNeeded(device)
         }
         activeDevice = device
         deviceFingerprint = fingerprint
@@ -756,6 +1055,7 @@ final class HIDRemoteMonitor {
 
     private func deviceDidRemoveOnMain(device: IOHIDDevice) {
         if let activeDevice, CFEqual(activeDevice, device) {
+            unregisterDeviceReportCallback(activeDevice)
             IOHIDDeviceClose(activeDevice, IOOptionBits(kIOHIDOptionsTypeNone))
             self.activeDevice = nil
             deviceFingerprint = nil
@@ -770,6 +1070,7 @@ final class HIDRemoteMonitor {
             return
         }
         let probedDevice = probedDevices.remove(at: probeIndex)
+        unregisterDeviceReportCallback(probedDevice)
         IOHIDDeviceClose(probedDevice, IOOptionBits(kIOHIDOptionsTypeNone))
         diagnosticLogger("HID DEVICE probe_removed")
     }
@@ -778,13 +1079,38 @@ final class HIDRemoteMonitor {
         from device: IOHIDDevice,
         reportID: UInt32,
         data: Data,
-        timestampNanoseconds: UInt64? = nil
+        timestampNanoseconds: UInt64? = nil,
+        path: HIDReportCallbackPath
     ) {
+        // macOS 27 同时投递 manager 与 device 回调。按实际到达的报告去重：
+        // 注册成功但不再投递的通道不能阻止另一条通道继续工作。
+        let reportUptime = timestampNanoseconds ?? monotonicNow()
+        let diagnosticsNow = monotonicNow()
+        let devicePointer = Self.deviceReportPointer(device)
+        deviceReportLock.lock()
+        let hasDeviceCallback = deviceReportPointers.contains(devicePointer)
+        deviceReportLock.unlock()
+        // 只有已经为这个设备注册 device 回调的 monitor 才需要双路径去重和健康诊断。
+        // 其他 monitor 只走 manager 通道，不能把它们误报成 device_silent。
+        if path != .simulated, hasDeviceCallback {
+            let key = HIDReportDeduplicationKey(
+                devicePointer: devicePointer,
+                reportID: reportID,
+                data: data
+            )
+            reportDeduplicationLock.lock()
+            let duplicate = reportDeduplicationCache.shouldDrop(
+                key: key,
+                timestampNanoseconds: diagnosticsNow
+            )
+            reportDeduplicationLock.unlock()
+            recordPathReport(path: path, duplicate: duplicate, nowNanoseconds: diagnosticsNow)
+            if duplicate { return }
+        }
         // 登记必须在本线程立刻完成：系统原生音量事件可能早于主线程处理报告。
         prearmManagedNativeEvents(from: device, reportID: reportID, data: data)
         // 报告时刻在进入主线程之前定下来：主线程一旦排队，处理时刻就不再代表
         // 用户真正按下或松开的时间。
-        let reportUptime = timestampNanoseconds ?? monotonicNow()
         let retained = Unmanaged.passRetained(device)
         DispatchQueue.main.async { [weak self] in
             guard let self else {
@@ -795,8 +1121,77 @@ final class HIDRemoteMonitor {
                 from: retained.takeRetainedValue(),
                 reportID: reportID,
                 data: data,
-                timestampNanoseconds: reportUptime
+                timestampNanoseconds: reportUptime,
+                path: path
             )
+        }
+    }
+
+    private func recordPathReport(
+        path: HIDReportCallbackPath,
+        duplicate: Bool,
+        nowNanoseconds: UInt64
+    ) {
+        let events = pathHealth.record(
+            path: path,
+            duplicate: duplicate,
+            nowNanoseconds: nowNanoseconds,
+            recoveryEnabled: usesDeviceReportCallback
+        )
+        for event in events {
+            switch event {
+            case .deviceDeliveryConfirmed:
+                diagnosticLogger("HID REPORT PATH device_delivery=confirmed")
+            case .deviceDeliveryRecovered:
+                diagnosticLogger("HID REPORT PATH device_delivery=recovered")
+            case .managerFallback:
+                diagnosticLogger("HID REPORT PATH fallback=manager reason=device_silent")
+            case let .window(window):
+                diagnosticLogger(
+                    "HID REPORT PATH WINDOW window_ms=\(window.windowMilliseconds) " +
+                        "device_reports=\(window.deviceReports) " +
+                        "manager_reports=\(window.managerReports) " +
+                        "duplicates=\(window.duplicateReports) " +
+                        "manager_fallback=\(window.fallbackReports) " +
+                        "device_healthy=\(window.deviceHealthy)"
+                )
+            case let .recoveryCandidate(attempt, managerReports):
+                diagnosticLogger(
+                    "HID REPORT PATH watchdog result=candidate reason=device_silent " +
+                        "attempt=\(attempt) manager_reports=\(managerReports)"
+                )
+                requestDeviceCallbackRecovery()
+            case let .recoveryExhausted(attempts):
+                diagnosticLogger(
+                    "HID REPORT PATH watchdog result=exhausted reason=device_silent " +
+                        "attempts=\(attempts)"
+                )
+            }
+        }
+    }
+
+    /// manager 仍在投递、device 连续两个窗口没有投递时，重挂一次 device 回调。
+    /// 退避与尝试上限由 `HIDReportPathHealth` 维护；即使重挂失败，manager 通道仍会继续处理报告。
+    private func requestDeviceCallbackRecovery() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.usesDeviceReportCallback, let device = self.activeDevice else {
+                self?.diagnosticLogger(
+                    "HID REPORT PATH watchdog result=unavailable reason=no_active_device"
+                )
+                return
+            }
+            let removed = self.unregisterDeviceReportCallback(device)
+            self.deviceReportCallbackRunLoop = nil
+            if removed {
+                self.registerDeviceReportCallbackIfNeeded(device)
+                self.diagnosticLogger(
+                    "HID REPORT PATH watchdog result=callback_reregistered reason=device_silent"
+                )
+            } else {
+                self.diagnosticLogger(
+                    "HID REPORT PATH watchdog result=skipped reason=registration_missing"
+                )
+            }
         }
     }
 
@@ -917,14 +1312,15 @@ final class HIDRemoteMonitor {
         from device: IOHIDDevice,
         reportID: UInt32,
         data: Data,
-        timestampNanoseconds: UInt64
+        timestampNanoseconds: UInt64,
+        path: HIDReportCallbackPath
     ) {
         guard manager != nil else {
-            diagnosticLogger("HID REPORT rejected reason=monitor_inactive")
+            diagnosticLogger("HID REPORT rejected reason=monitor_inactive path=\(path.logName)")
             return
         }
         guard settings.customMappingEnabled || backOnlyMode else {
-            diagnosticLogger("HID REPORT rejected reason=mapping_disabled")
+            diagnosticLogger("HID REPORT rejected reason=mapping_disabled path=\(path.logName)")
             return
         }
         guard Self.isLocationAllowed(
@@ -935,7 +1331,7 @@ final class HIDRemoteMonitor {
                 "HID REPORT rejected reason=unsafe_location " +
                     "report_id=\(reportID) bytes=\(data.count) " +
                     "has_location=\(Self.locationID(for: device) != nil) " +
-                    "allowlist_configured=\(allowedLocationIDs != nil)"
+                    "allowlist_configured=\(allowedLocationIDs != nil) path=\(path.logName)"
             )
             return
         }
@@ -950,18 +1346,24 @@ final class HIDRemoteMonitor {
         case let .accepted(value):
             fingerprint = value
         case let .rejected(reason):
-            diagnosticLogger("HID REPORT rejected reason=\(reason)")
+            diagnosticLogger("HID REPORT rejected reason=\(reason) path=\(path.logName)")
             return
         }
         let discoveryUsages: Set<UInt16>?
         if deviceFingerprint == nil, targetFingerprint == nil {
-            guard let usages = parsedUsages(reportID: reportID, data: data, source: "device") else {
+            guard let usages = parsedUsages(
+                reportID: reportID,
+                data: data,
+                source: "device",
+                path: path
+            ) else {
                 return
             }
             guard Self.shouldPromoteDiscoveryReport(usages: usages) else {
                 diagnosticLogger(
                     "HID REPORT deferred reason=discovery_no_known_button source=device " +
-                        "id=\(reportID) bytes=\(data.count) usage_count=\(usages.count)"
+                        "id=\(reportID) bytes=\(data.count) usage_count=\(usages.count) " +
+                        "path=\(path.logName)"
                 )
                 return
             }
@@ -976,13 +1378,17 @@ final class HIDRemoteMonitor {
                     fingerprint: fingerprint,
                     allowManagerFallback: true
                 ) else {
-                    diagnosticLogger("HID REPORT rejected reason=device_activation_failed")
+                    diagnosticLogger(
+                        "HID REPORT rejected reason=device_activation_failed path=\(path.logName)"
+                    )
                     return
                 }
             }
         }
         guard runtimePermissionsAreValid() else {
-            diagnosticLogger("HID REPORT rejected reason=runtime_permission_revoked")
+            diagnosticLogger(
+                "HID REPORT rejected reason=runtime_permission_revoked path=\(path.logName)"
+            )
             releaseForRevokedPermissions()
             return
         }
@@ -992,14 +1398,16 @@ final class HIDRemoteMonitor {
                 data: data,
                 source: "device",
                 usages: discoveryUsages,
-                timestampNanoseconds: timestampNanoseconds
+                timestampNanoseconds: timestampNanoseconds,
+                path: path
             )
         } else {
             parseAndProcess(
                 reportID: reportID,
                 data: data,
                 source: "device",
-                timestampNanoseconds: timestampNanoseconds
+                timestampNanoseconds: timestampNanoseconds,
+                path: path
             )
         }
     }
@@ -1007,11 +1415,12 @@ final class HIDRemoteMonitor {
     fileprivate func reportCallbackRejected(
         reason: String,
         result: IOReturn,
-        reportLength: CFIndex
+        reportLength: CFIndex,
+        path: HIDReportCallbackPath
     ) {
         diagnosticLogger(
             "HID REPORT callback_rejected reason=\(reason) result=\(result) " +
-                "bytes=\(max(0, reportLength))"
+                "bytes=\(max(0, reportLength)) path=\(path.logName)"
         )
     }
 
@@ -1041,18 +1450,24 @@ final class HIDRemoteMonitor {
         timestampNanoseconds: UInt64?
     ) {
         guard settings.customMappingEnabled || backOnlyMode else {
-            diagnosticLogger("HID REPORT rejected reason=mapping_disabled source=simulated")
+            diagnosticLogger(
+                "HID REPORT rejected reason=mapping_disabled source=simulated path=simulated"
+            )
             return
         }
         guard runtimePermissionsAreValid() else {
-            diagnosticLogger("HID REPORT rejected reason=runtime_permission_revoked source=simulated")
+            diagnosticLogger(
+                "HID REPORT rejected reason=runtime_permission_revoked " +
+                    "source=simulated path=simulated"
+            )
             return
         }
         parseAndProcess(
             reportID: reportID,
             data: data,
             source: "simulated",
-            timestampNanoseconds: timestampNanoseconds ?? monotonicNow()
+            timestampNanoseconds: timestampNanoseconds ?? monotonicNow(),
+            path: .simulated
         )
     }
 
@@ -1067,9 +1482,15 @@ final class HIDRemoteMonitor {
         reportID: UInt32,
         data: Data,
         source: String,
-        timestampNanoseconds: UInt64
+        timestampNanoseconds: UInt64,
+        path: HIDReportCallbackPath
     ) {
-        guard let usages = parsedUsages(reportID: reportID, data: data, source: source) else {
+        guard let usages = parsedUsages(
+            reportID: reportID,
+            data: data,
+            source: source,
+            path: path
+        ) else {
             return
         }
         processParsedReport(
@@ -1077,15 +1498,21 @@ final class HIDRemoteMonitor {
             data: data,
             source: source,
             usages: usages,
-            timestampNanoseconds: timestampNanoseconds
+            timestampNanoseconds: timestampNanoseconds,
+            path: path
         )
     }
 
-    private func parsedUsages(reportID: UInt32, data: Data, source: String) -> Set<UInt16>? {
+    private func parsedUsages(
+        reportID: UInt32,
+        data: Data,
+        source: String,
+        path: HIDReportCallbackPath
+    ) -> Set<UInt16>? {
         guard let usages = RemoteHIDReportParser.usages(reportID: reportID, data: data) else {
             diagnosticLogger(
                 "HID REPORT rejected reason=parse_failed source=\(source) " +
-                    "id=\(reportID) bytes=\(data.count)"
+                    "id=\(reportID) bytes=\(data.count) path=\(path.logName)"
             )
             return nil
         }
@@ -1097,7 +1524,8 @@ final class HIDRemoteMonitor {
         data: Data,
         source: String,
         usages: Set<UInt16>,
-        timestampNanoseconds: UInt64
+        timestampNanoseconds: UInt64,
+        path: HIDReportCallbackPath
     ) {
         // TV and volume are always managed, unlike intentional left/right passthrough.
         // Register before diagnostics, UI callbacks and configuration lookups.
@@ -1111,7 +1539,8 @@ final class HIDRemoteMonitor {
         }
         diagnosticLogger(
             "HID REPORT accepted source=\(source) id=\(reportID) bytes=\(data.count) " +
-                "usage_count=\(usages.count) buttons=\(Self.buttonList(for: usages))"
+                "usage_count=\(usages.count) buttons=\(Self.buttonList(for: usages)) " +
+                "path=\(path.logName)"
         )
         if backOnlyMode {
             processBackOnly(usages: usages)
@@ -1154,6 +1583,19 @@ final class HIDRemoteMonitor {
                         "phase=observed correlation=timing_only system_fn_delivery=unknown"
                 )
             }
+        }
+        let voicePressed = pressed.contains(UInt16(0x3E)) || pressed.contains(UInt16(0x0C))
+        let voiceReleased = released.contains(UInt16(0x3E)) || released.contains(UInt16(0x0C))
+        if voicePressed {
+            voicePressActive = true
+            voicePressProfileID = profileID
+            onVoiceUsageDown?(profileID)
+        }
+        if voiceReleased {
+            let releasedProfileID = voicePressActive ? voicePressProfileID : profileID
+            voicePressActive = false
+            voicePressProfileID = nil
+            onVoiceUsageUp?(releasedProfileID)
         }
         activeUsages = usages
         onActiveButtons?(profileID, RemoteButton.buttons(for: usages))
@@ -1206,7 +1648,12 @@ final class HIDRemoteMonitor {
             var shouldPerformAction = true
             if let deviceFingerprint,
                let routing = onButtonPressed?(profileID, deviceFingerprint, button) {
-                if profileID == nil {
+                // 报告来自哪台设备，就使用哪台设备的档案。monitor 之前绑定的档案
+                // 可能是上一次连接或页面选择留下的，不能用来解析本次按键动作。
+                if profileID != routing.profileID {
+                    if profileID != nil {
+                        diagnosticLogger("HID ROUTE profile_reassigned reason=source_device_changed")
+                    }
                     profileID = routing.profileID
                 }
                 shouldPerformAction = routing.shouldPerformAction
@@ -1381,7 +1828,12 @@ final class HIDRemoteMonitor {
         guard pressed.contains(RemoteButton.back.hidUsage) else { return }
         let configured = ConfiguredButtonAction(action: .deleteBackward, shortcut: nil)
         guard actionPerformer(.back, .singleClick, configured) else {
-            releaseForRevokedPermissions()
+            logActionFailure(
+                button: .back,
+                trigger: .singleClick,
+                action: .deleteBackward,
+                path: "back_only"
+            )
             return
         }
         AppLogger.shared.write(
@@ -1713,7 +2165,13 @@ final class HIDRemoteMonitor {
                 self.lastPageRepeatAt[usage] = now
             }
             if !self.actionPerformer(button, .singleClick, current) {
-                self.releaseForRevokedPermissions()
+                self.repeatTimers.removeValue(forKey: usage)?.cancel()
+                self.logActionFailure(
+                    button: button,
+                    trigger: .singleClick,
+                    action: current.action,
+                    path: "repeat"
+                )
             }
         }
         repeatTimers[usage] = timer
@@ -1795,6 +2253,21 @@ final class HIDRemoteMonitor {
         return snapshot
     }
 
+    /// A button action is a single-press request, not a monitor lifecycle event.
+    /// Keep the device monitor alive so one failed action cannot disable every
+    /// other button. Device removal and revoked permissions have their own paths.
+    private func logActionFailure(
+        button: RemoteButton,
+        trigger: ButtonTrigger,
+        action: ButtonAction,
+        path: String
+    ) {
+        diagnosticLogger(
+            "HID ACTION failed button=\(button.rawValue) trigger=\(trigger.rawValue) " +
+                "action=\(action.rawValue) path=\(path) monitor_retained=true"
+        )
+    }
+
     private func performConfiguredAction(
         for button: RemoteButton,
         trigger: ButtonTrigger,
@@ -1839,15 +2312,15 @@ final class HIDRemoteMonitor {
             return true
         }
         guard actionPerformer(button, trigger, configured) else {
-            diagnosticLogger(
-                "HID ACTION failed button=\(button.rawValue) trigger=\(trigger.rawValue) " +
-                    "action=\(configured.action.rawValue)"
-            )
             // A library rejection is not evidence of revoked Accessibility permission.
             // Preserve the held edge so duplicate reports cannot restart the action.
-            if configured.action == .combinationAction { return false }
-            stop()
-            updateStatus(LocalizedMessage("button_mapping.permission.accessibility_expired"))
+            // The monitor remains alive; only this button's interaction is cancelled.
+            logActionFailure(
+                button: button,
+                trigger: trigger,
+                action: configured.action,
+                path: "button"
+            )
             return false
         }
         AppLogger.shared.write(
@@ -2490,6 +2963,8 @@ final class HIDRemoteMonitor {
     }
 
     private func resetInputState() {
+        voicePressActive = false
+        voicePressProfileID = nil
         onInputReset?(profileID)
         if appSwitcherSession.isActive {
             _ = appSwitcherSession.cancel()
@@ -2575,6 +3050,10 @@ final class HIDRemoteMonitor {
         guard prepareNativeKeys() else {
             updateStatus(LocalizedMessage("button_mapping.error.native_mapping_failed"))
             diagnosticLogger("HID DEVICE rejected reason=native_mapping_not_verified")
+            // 设备匹配先于 HID 服务可枚举是重连时的常态：`RemoteNativeKeyMapper` 的
+            // `prepare()` 因此写成「每次设备激活重新枚举」，但校验失败后没有任何重试，
+            // 于是一次 `reason=no_service` 就让设备永久不被接管。
+            onNativeMappingVerificationFailed?()
             return false
         }
         nativeKeysNeutralized = true

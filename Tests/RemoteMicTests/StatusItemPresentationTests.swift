@@ -211,7 +211,7 @@ struct StatusItemPresentationTests {
         for state: StatusItemPresentation in [
             .disconnected, .connected, .streaming, .streamingWarning, .streamingCritical, .disconnected
         ] {
-            state.apply(to: button, description: "SayAll: \(state.rawValue)")
+            state.apply(to: button, description: "SayAll: \(state.rawValue)", showsHoverTooltip: true)
             #expect(button.appearsDisabled == (state == .disconnected))
             #expect(button.isEnabled)
             #expect(button.target === target)
@@ -228,7 +228,7 @@ struct StatusItemPresentationTests {
             }
             #expect(image.size == NSSize(width: 18, height: 18))
         }
-        StatusItemPresentation.disconnected.apply(to: button, description: "无线麦：未连接设备")
+        StatusItemPresentation.disconnected.apply(to: button, description: "无线麦：未连接设备", showsHoverTooltip: true)
         #expect(button.toolTip == "无线麦：未连接设备")
         #expect(button.accessibilityLabel() == button.toolTip)
         #expect(button.appearsDisabled)

@@ -124,6 +124,83 @@ enum HIDMappingRecoveryPolicy {
         else { return nil }
         return retryDelays[attempt]
     }
+
+    /// 设备已经匹配、但它的 HID 服务还枚举不出来时的重试间隔。
+    ///
+    /// 与 `retryDelay` 共用同一组退避间隔，但不要求蓝牙桥已经 ready：设备已经匹配
+    /// 本身就是它在位的证据，而重连时设备总是先于服务出现。2026-11-13 的 Intel 现场
+    /// 只有一次 `HID NATIVE MAPPING phase=prepare result=pending reason=no_service`，
+    /// 之后不再重试，F5→Fn 映射再也没写回去，语音键的原生 F5 直接进了系统。
+    static func deviceVerificationRetryDelay(
+        forAttempt attempt: Int,
+        started: Bool,
+        hasMatchingServices: Bool
+    ) -> TimeInterval? {
+        guard started,
+              !hasMatchingServices,
+              retryDelays.indices.contains(attempt)
+        else { return nil }
+        return retryDelays[attempt]
+    }
+
+    /// 服务已经枚举出来、但写入后回读不一致时的重试间隔。
+    ///
+    /// 这一类的失败不能用 `hasMatchingServices` 当门槛：失败恰恰发生在服务存在、
+    /// 系统瞬时多枚举出一份重复服务的时刻，重复服务几秒内就会消失。2026-11-23
+    /// 的 RC003 现场只有一次 `reason=mapping_not_verified`，之后再不重试，整场
+    /// 按键都不被接管。
+    static func verificationFailedRetryDelay(
+        forAttempt attempt: Int,
+        started: Bool
+    ) -> TimeInterval? {
+        guard started, retryDelays.indices.contains(attempt) else { return nil }
+        return retryDelays[attempt]
+    }
+}
+
+/// 系统唤醒后补写语音键映射的有限重试。
+///
+/// 语音键的 `F5 → Fn` 只由 `applyHIDSettings()` 写入，而该方法只在蓝牙桥从非
+/// ready 进入 ready 时触发。唤醒时若链路没有发生跃迁（例如睡前本来就没就绪，
+/// `RemoteWakeRecoveryPolicy` 会直接跳过唤醒重连），HID 服务虽然重新附着、普通键
+/// 也重新中和，语音键却会一直保持原始 F5，第三方语音工具收不到 Fn。
+///
+/// 用户真正回来时（屏幕唤醒）是一个明确事件，这里不再依赖蓝牙状态，直接做有界补写。
+enum VoiceFunctionMappingWakeRecoveryPolicy {
+    /// 唤醒后 HID 服务可能晚于蓝牙就绪才枚举出来；四次尝试覆盖约 17.5 秒，
+    /// 之后停止，不持续轮询。
+    static let retryDelays: [TimeInterval] = [0.5, 2, 5, 10]
+
+    /// `systemDidWake` 在睡眠期间每 40 秒左右会被维护性暗唤醒触发一次，屏幕并不点亮，
+    /// 也没有用户操作。现场日志里一次 5 小时的睡眠有 503 次 `system_did_wake`、只有
+    /// 12 次 `screen_did_wake`；只在系统唤醒上排程会让整夜产生上千次空写。
+    ///
+    /// 因此以 `screenDidWake`（用户真正回到机器前）为准；`systemDidWake` 只在其发生
+    /// 时屏幕已经点亮（例如合盖接外显）才排程。
+    static func shouldSchedule(
+        event: SystemAudioLifecycleEvent,
+        started: Bool,
+        customMappingEnabled: Bool,
+        displayAsleep: Bool
+    ) -> Bool {
+        guard started, customMappingEnabled else { return false }
+        switch event {
+        case .screenDidWake:
+            return true
+        case .systemDidWake:
+            return !displayAsleep
+        default:
+            return false
+        }
+    }
+
+    /// 不在排程前用 `voiceFunctionMapper.isApplied` 提前判定：那个标记只描述
+    /// 上一次写入，唤醒后系统可能已经重建了 HID 服务，标记仍是旧值。每次唤醒
+    /// 都按真实枚举结果重写，四次跑满后停止。
+    static func retryDelay(forAttempt attempt: Int, started: Bool) -> TimeInterval? {
+        guard started, retryDelays.indices.contains(attempt) else { return nil }
+        return retryDelays[attempt]
+    }
 }
 
 enum MobileVoiceStopDisposition: Equatable {
@@ -303,6 +380,22 @@ enum BluetoothVoiceStopPolicy {
     static func shouldFlushAudio(handledByFnTapMode _: Bool) -> Bool {
         false
     }
+
+    /// The remote's 60-second timeout is not a physical Fn release: the target
+    /// voice tool can remain in its hold-to-dictate state. Force one software
+    /// Fn up only for that timeout, and only when the hardware-mapped key is not
+    /// already managed by the software latch or the Fn-tap session.
+    static func shouldForceHardwareVoiceKeyRelease(
+        mode: VoiceKeyMode,
+        fnTapEnabled: Bool,
+        isHeldByLatch: Bool,
+        reason: BluetoothVoiceStopReason?
+    ) -> Bool {
+        !fnTapEnabled &&
+            !isHeldByLatch &&
+            mode.usesHardwareMapping &&
+            reason == .remoteTimeout
+    }
 }
 
 enum VoiceKeyPendingDownPolicy {
@@ -395,6 +488,41 @@ struct AudioRecoveryCoalescingState {
     mutating func reset() {
         pendingEventCount = 0
         includesHardwareChange = false
+    }
+}
+
+enum AudioConfigurationCompletionPolicy {
+    static func reportsReady(configured: Bool, readyNow: Bool) -> Bool {
+        configured && readyNow
+    }
+}
+
+enum AudioRecoveryBackoffPolicy {
+    static let retryDelays: [TimeInterval] = [2, 4, 8]
+
+    static func retryDelay(forRetry retry: Int) -> TimeInterval? {
+        guard retry >= 0, retryDelays.indices.contains(retry) else { return nil }
+        return retryDelays[retry]
+    }
+}
+
+struct AudioRecoveryBackoffState {
+    private(set) var retryCount = 0
+
+    mutating func nextRetryDelay() -> TimeInterval? {
+        guard let delay = AudioRecoveryBackoffPolicy.retryDelay(forRetry: retryCount) else {
+            return nil
+        }
+        retryCount += 1
+        return delay
+    }
+
+    mutating func reset() {
+        retryCount = 0
+    }
+
+    var exhausted: Bool {
+        AudioRecoveryBackoffPolicy.retryDelay(forRetry: retryCount) == nil
     }
 }
 
@@ -620,6 +748,13 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
     )
     private let audioOutput = VirtualAudioOutput()
     private let diagnosticLogUploader: DiagnosticLogUploader
+    private let externalActionSender: (
+        ButtonAction,
+        CustomKeyboardShortcut?,
+        CustomApplicationProfile?,
+        Bool
+    ) -> Bool
+    private let customApplicationURLResolver: (String) -> URL?
     private var recordingPlayback: AVAudioPlayer?
 
     func isOnboardingControlSourceConnected(_ source: OnboardingControlSource) -> Bool {
@@ -963,7 +1098,22 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
     private var completedUpdateHIDRecoveryWorkItem: DispatchWorkItem?
     private var hidMappingRecoveryWorkItem: DispatchWorkItem?
     private var hidMappingRecoveryAttempt = 0
+    /// 服务已在、但写入回读不一致导致的重试计数；与「服务还枚举不出来」的预算分开，
+    /// 由一次成功接管清零，避免两条恢复路径互相重置。
+    private var hidVerificationRecoveryAttempt = 0
+    private var hidMappingRecoveryVerificationPending = false
     private var hidMappingRecoveryGeneration: UInt64 = 0
+    private var voiceWakeRecoveryWorkItem: DispatchWorkItem?
+    private var voiceWakeRecoveryAttempt = 0
+    private var voiceWakeRecoveryGeneration: UInt64 = 0
+    private var activeVoiceUsageProfileIDs = Set<UUID>()
+    private var hasUnidentifiedVoiceUsage = false
+    private var voiceMappingCheckWorkItem: DispatchWorkItem?
+    private var voiceMappingRepairWorkItem: DispatchWorkItem?
+    private var voiceMappingRepairAttempt = 0
+    private var voiceMappingRepairPending = false
+    private var voiceMappingLastRepairAt: Date?
+    private var voiceMappingCooldownLogged = false
     private let audioPreparationQueue = DispatchQueue(label: "RemoteMic.audioPreparation", qos: .userInitiated)
     private var audioConfigurationGeneration: UInt64 = 0
     private var audioStartupGeneration: UInt64 = 0
@@ -972,8 +1122,12 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
     private let audioHardwareListenerQueue = DispatchQueue(label: "RemoteMic.audioHardware")
     private var observedAudioHardwareAddresses: [AudioObjectPropertyAddress] = []
     private var audioRecoveryWorkItem: DispatchWorkItem?
+    private var audioRecoveryRetryWorkItem: DispatchWorkItem?
+    private var audioRecoveryInFlightGeneration: UInt64?
+    private var audioRecoveryRetryExhausted = false
     private var audioRecoveryGeneration: UInt64 = 0
     private var audioRecoveryCoalescingState = AudioRecoveryCoalescingState()
+    private var audioRecoveryBackoffState = AudioRecoveryBackoffState()
     private var virtualAudioReleaseGeneration: UInt64 = 0
     private var pendingVirtualAudioRelease: (generation: UInt64, reason: String)?
     private var idleVirtualAudioReleaseWorkItem: DispatchWorkItem?
@@ -1000,7 +1154,23 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
             ProcessInfo.processInfo.arguments.contains("--rc003-voice-extension-test") ||
             (Bundle.main.object(forInfoDictionaryKey: "RC003VoiceExtensionTestEnabled") as? Bool == true),
         recordingAssetStore: RecordingAssetStore = RecordingAssetStore(),
-        diagnosticLogUploader: DiagnosticLogUploader = .shared
+        diagnosticLogUploader: DiagnosticLogUploader = .shared,
+        externalActionSender: @escaping (
+            ButtonAction,
+            CustomKeyboardShortcut?,
+            CustomApplicationProfile?,
+            Bool
+        ) -> Bool = {
+            KeyboardInjector.send(
+                $0,
+                shortcut: $1,
+                applicationProfile: $2,
+                focusCustomApplication: $3
+            )
+        },
+        customApplicationURLResolver: @escaping (String) -> URL? = {
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0)
+        }
     ) {
         self.settings = settings
         self.privateFeature = privateFeature
@@ -1011,6 +1181,8 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
         self.rc003VoiceExtensionTestEnabled = rc003VoiceExtensionTestEnabled
         self.recordingAssetStore = recordingAssetStore
         self.diagnosticLogUploader = diagnosticLogUploader
+        self.externalActionSender = externalActionSender
+        self.customApplicationURLResolver = customApplicationURLResolver
         super.init()
         if settings.siriRemoteEnabled, settings.siriRemoteNeedsUserAction {
             siriRemoteAudioStatus = "unavailable:authorization_user_action_required"
@@ -1533,6 +1705,8 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
         guard started else { return }
         started = false
         cancelHIDMappingRecovery(reason: "app_stop")
+        cancelVoiceFunctionMappingWakeRecovery(reason: "app_stop")
+        resetVoiceMappingRepairState(reason: "app_stop")
         completedUpdateHIDRecoveryWorkItem?.cancel()
         completedUpdateHIDRecoveryWorkItem = nil
         audioStartupGeneration &+= 1
@@ -1542,7 +1716,12 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
         audioRecoveryGeneration &+= 1
         audioRecoveryWorkItem?.cancel()
         audioRecoveryWorkItem = nil
+        audioRecoveryRetryWorkItem?.cancel()
+        audioRecoveryRetryWorkItem = nil
+        audioRecoveryInFlightGeneration = nil
+        audioRecoveryRetryExhausted = false
         audioRecoveryCoalescingState.reset()
+        audioRecoveryBackoffState.reset()
         stopObservingAudioHardware()
         cancelTestToneIfNeeded(
             statusMessage: LocalizedMessage("app.status.stopped"),
@@ -2875,6 +3054,18 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
                 "mobile_voice=\(activeMobileVoiceSource != nil) " +
                 "test_tone=\(isPlayingTestTone) audio_ready=\(isAudioOutputReady)"
         )
+        // 唤醒补写不放在 `changed` 之后：即使本次没有观察到配对的睡眠事件，
+        // 系统唤醒本身仍会让 HID 服务重新附着，语音键映射同样需要写回。
+        if VoiceFunctionMappingWakeRecoveryPolicy.shouldSchedule(
+            event: event,
+            started: started,
+            customMappingEnabled: settings.customMappingEnabled,
+            displayAsleep: CGDisplayIsAsleep(CGMainDisplayID()) != 0
+        ) {
+            scheduleVoiceFunctionMappingWakeRecovery()
+        } else if event.isSuspending {
+            cancelVoiceFunctionMappingWakeRecovery(reason: event.rawValue)
+        }
         guard started, changed else { return }
         if event.isSuspending { macMicrophoneSession.stop(failure: .interrupted) }
         setBluetoothSystemSuspended(
@@ -2941,6 +3132,9 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
         cancelVirtualAudioReleaseIfPending(trigger: "rebind_\(reason)")
         virtualAudioReleaseGeneration &+= 1
         audioConfigurationGeneration &+= 1
+        if !reason.hasPrefix("recovery_") {
+            invalidatePendingAudioRecovery()
+        }
         let generation = audioConfigurationGeneration
         let deviceUID = settings.selectedAudioDeviceUID
         AppLogger.shared.write("AUDIO REBIND begin reason=\(reason) state={\(audioOutput.diagnosticState())}")
@@ -2961,7 +3155,11 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
                 }
                 self.audioStatus = self.audioOutput.status
                 self.isAudioOutputReady = self.audioOutput.isReadyForTestTone
-                self.testToneStatus = self.isAudioOutputReady
+                let reportsReady = AudioConfigurationCompletionPolicy.reportsReady(
+                    configured: configured,
+                    readyNow: self.isAudioOutputReady
+                )
+                self.testToneStatus = reportsReady
                     ? LocalizedMessage("audio.test_tone.ready")
                     : LocalizedMessage("audio.output.none_or_unavailable")
                 AppLogger.shared.write(
@@ -2983,23 +3181,42 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
                     component: "audio",
                     action: "configure",
                     phase: "completed",
-                    result: configured && self.isAudioOutputReady ? "ready" : "failed",
+                    result: reportsReady ? "ready" : "failed",
                     reason: publicReason,
                     source: "app"
                 )
+                if reportsReady {
+                    self.resetAudioRecoveryRetryState()
+                }
                 if configured {
                     self.restoreManagedDefaultInputIfAppropriate(reason: reason)
                     self.scheduleIdleVirtualAudioRelease()
                 }
-                completion(configured)
+                completion(reportsReady)
             }
         }
+    }
+
+    private func invalidatePendingAudioRecovery() {
+        audioRecoveryGeneration &+= 1
+        audioRecoveryWorkItem?.cancel()
+        audioRecoveryWorkItem = nil
+        audioRecoveryInFlightGeneration = nil
+        resetAudioRecoveryRetryState()
+    }
+
+    private func resetAudioRecoveryRetryState() {
+        audioRecoveryBackoffState.reset()
+        audioRecoveryRetryWorkItem?.cancel()
+        audioRecoveryRetryWorkItem = nil
+        audioRecoveryRetryExhausted = false
     }
 
     @discardableResult
     private func ensureVirtualAudioOutputReady(reason: String) -> Bool {
         isAudioOutputReady = audioOutput.isReadyForTestTone
         guard !isAudioOutputReady else {
+            invalidatePendingAudioRecovery()
             AppLogger.shared.write(
                 "AUDIO HEALTH ready reason=\(reason) state={\(audioOutput.diagnosticState())}"
             )
@@ -3018,6 +3235,7 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
     ) {
         if audioOutput.isReadyForTestTone {
             isAudioOutputReady = true
+            invalidatePendingAudioRecovery()
             completion(true)
             return
         }
@@ -3110,6 +3328,38 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
                 )
                 return
             }
+            if reason == "engine_configuration_change", self.audioRecoveryInFlightGeneration != nil {
+                AppLogger.shared.write(
+                    "AUDIO RECOVERY ignored reason=\(reason) detail=\(details) recovery_in_flight " +
+                        "retry_attempt=\(self.audioRecoveryBackoffState.retryCount) " +
+                        "state={\(self.audioOutput.diagnosticState())}"
+                )
+                return
+            }
+            if reason == "engine_configuration_change", self.audioRecoveryRetryWorkItem != nil {
+                AppLogger.shared.write(
+                    "AUDIO RECOVERY ignored reason=\(reason) detail=\(details) retry_pending " +
+                        "retry_attempt=\(self.audioRecoveryBackoffState.retryCount) " +
+                        "state={\(self.audioOutput.diagnosticState())}"
+                )
+                return
+            }
+            if reason == "engine_configuration_change", self.audioRecoveryRetryExhausted {
+                AppLogger.shared.write(
+                    "AUDIO RECOVERY ignored reason=\(reason) detail=\(details) retry_exhausted " +
+                        "retry_attempt=\(self.audioRecoveryBackoffState.retryCount) " +
+                        "active_audio=\(self.hasActiveVirtualAudioSource) " +
+                        "state={\(self.audioOutput.diagnosticState())}"
+                )
+                return
+            }
+            if reason == "hardware_change" {
+                self.audioRecoveryBackoffState.reset()
+                self.audioRecoveryRetryWorkItem?.cancel()
+                self.audioRecoveryRetryWorkItem = nil
+                self.audioRecoveryInFlightGeneration = nil
+                self.audioRecoveryRetryExhausted = false
+            }
             self.audioRecoveryCoalescingState.recordEvent(reason: reason)
             self.audioRecoveryGeneration &+= 1
             let generation = self.audioRecoveryGeneration
@@ -3119,11 +3369,19 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
                       self.started,
                       self.audioRecoveryGeneration == generation
                 else { return }
+                self.audioRecoveryInFlightGeneration = nil
                 let startedAtUptime = ProcessInfo.processInfo.systemUptime
                 let coalesced = self.audioRecoveryCoalescingState.consumePendingEvents()
                 let effectiveReason = coalesced.includesHardwareChange
                     ? "hardware_change"
                     : reason
+                if coalesced.includesHardwareChange {
+                    self.audioRecoveryBackoffState.reset()
+                    self.audioRecoveryRetryWorkItem?.cancel()
+                    self.audioRecoveryRetryWorkItem = nil
+                    self.audioRecoveryInFlightGeneration = nil
+                    self.audioRecoveryRetryExhausted = false
+                }
                 AppLogger.shared.write(
                     "AUDIO RECOVERY operation_id=\(generation) phase=started result=pending " +
                         "requested_reason=\(reason) effective_reason=\(effectiveReason) " +
@@ -3168,10 +3426,14 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
                         "state={\(self.audioOutput.diagnosticState())}"
                 )
                 self.refreshAudioDevices()
+                self.audioRecoveryInFlightGeneration = generation
                 self.applyAudioSettings(reason: "recovery_\(effectiveReason)") { [weak self] _ in
                     guard let self,
                           self.audioRecoveryGeneration == generation
                     else { return }
+                    if self.audioRecoveryInFlightGeneration == generation {
+                        self.audioRecoveryInFlightGeneration = nil
+                    }
                     let completedSnapshot = self.audioOutput.diagnosticSnapshot()
                     let ready = completedSnapshot.engineRunning &&
                         completedSnapshot.playerPlaying &&
@@ -3188,11 +3450,139 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
                             "state={\(self.audioOutput.diagnosticState())}"
                     )
                     self.audioRecoveryWorkItem = nil
+                    if ready {
+                        self.resetAudioRecoveryRetryState()
+                    } else if self.shouldKeepVirtualAudioActive,
+                              !self.systemAudioSuspensionState.isSuspended {
+                        self.scheduleAudioRecoveryRetry(reason: effectiveReason)
+                    } else {
+                        let reason = self.systemAudioSuspensionState.isSuspended
+                            ? "system_suspended"
+                            : "virtual_audio_inactive"
+                        self.skipAudioRecoveryRetry(reason: reason)
+                    }
                 }
             }
             self.audioRecoveryWorkItem = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
         }
+    }
+
+    private func skipAudioRecoveryRetry(reason: String) {
+        let attempts = audioRecoveryBackoffState.retryCount
+        audioRecoveryRetryWorkItem?.cancel()
+        audioRecoveryRetryWorkItem = nil
+        audioRecoveryInFlightGeneration = nil
+        audioRecoveryBackoffState.reset()
+        AppLogger.shared.write(
+            "AUDIO RECOVERY retry_skipped reason=\(reason) " +
+                "attempt=\(attempts) state={\(audioOutput.diagnosticState())}"
+        )
+    }
+
+    private func scheduleAudioRecoveryRetry(reason: String) {
+        guard started else {
+            audioRecoveryRetryWorkItem = nil
+            return
+        }
+        guard !systemAudioSuspensionState.isSuspended else {
+            skipAudioRecoveryRetry(reason: "system_suspended")
+            return
+        }
+        guard shouldKeepVirtualAudioActive else {
+            skipAudioRecoveryRetry(reason: "virtual_audio_inactive")
+            return
+        }
+        guard !macMicrophoneState.isActive else {
+            skipAudioRecoveryRetry(reason: "mac_microphone_active")
+            return
+        }
+        guard let delay = audioRecoveryBackoffState.nextRetryDelay() else {
+            audioRecoveryRetryWorkItem = nil
+            audioRecoveryInFlightGeneration = nil
+            audioRecoveryRetryExhausted = true
+            AppLogger.shared.write(
+                "AUDIO RECOVERY retry_exhausted reason=\(reason) " +
+                    "attempts=\(audioRecoveryBackoffState.retryCount) " +
+                    "state={\(audioOutput.diagnosticState())}"
+            )
+            return
+        }
+        let attempt = audioRecoveryBackoffState.retryCount
+        audioRecoveryRetryWorkItem?.cancel()
+        let generation = audioRecoveryGeneration
+        let work = DispatchWorkItem { [weak self] in
+            guard let self,
+                  self.started,
+                  self.audioRecoveryGeneration == generation
+            else { return }
+            self.audioRecoveryInFlightGeneration = nil
+            let snapshot = self.audioOutput.diagnosticSnapshot()
+            if snapshot.engineRunning,
+               snapshot.playerPlaying,
+               snapshot.boundToSelectedDevice == true {
+                self.audioRecoveryBackoffState.reset()
+                self.audioRecoveryRetryWorkItem = nil
+                self.audioRecoveryInFlightGeneration = nil
+                AppLogger.shared.write(
+                    "AUDIO RECOVERY retry completed result=ready reason=already_healthy " +
+                        "attempt=\(attempt)"
+                )
+                return
+            }
+            guard self.systemAudioSuspensionState.isSuspended == false else {
+                self.skipAudioRecoveryRetry(reason: "system_suspended")
+                return
+            }
+            guard self.shouldKeepVirtualAudioActive else {
+                self.skipAudioRecoveryRetry(reason: "virtual_audio_inactive")
+                return
+            }
+            guard !self.macMicrophoneState.isActive else {
+                self.skipAudioRecoveryRetry(reason: "mac_microphone_active")
+                return
+            }
+            guard self.hasActiveVirtualAudioSource || snapshot.pendingBuffers > 0 else {
+                self.skipAudioRecoveryRetry(reason: "no_active_audio")
+                return
+            }
+            AppLogger.shared.write(
+                "AUDIO RECOVERY retry started attempt=\(attempt) " +
+                    "delay_ms=\(Int(delay * 1_000)) reason=\(reason) " +
+                    "state={\(self.audioOutput.diagnosticState())}"
+            )
+            self.audioRecoveryInFlightGeneration = generation
+            self.applyAudioSettings(reason: "recovery_retry") { [weak self] _ in
+                guard let self,
+                      self.audioRecoveryGeneration == generation
+                else { return }
+                if self.audioRecoveryInFlightGeneration == generation {
+                    self.audioRecoveryInFlightGeneration = nil
+                }
+                let completedSnapshot = self.audioOutput.diagnosticSnapshot()
+                let ready = completedSnapshot.engineRunning &&
+                    completedSnapshot.playerPlaying &&
+                    completedSnapshot.boundToSelectedDevice == true
+                AppLogger.shared.write(
+                    "AUDIO RECOVERY retry completed " +
+                        "result=\(ready ? "ready" : "degraded") attempt=\(attempt) " +
+                        "reason=\(reason) " +
+                        "engine_running=\(completedSnapshot.engineRunning) " +
+                        "player_playing=\(completedSnapshot.playerPlaying) " +
+                        "bound_to_selected=\(self.optionalDiagnosticBool(completedSnapshot.boundToSelectedDevice)) " +
+                        "pending_buffers=\(completedSnapshot.pendingBuffers) " +
+                        "pending_samples=\(completedSnapshot.pendingSamples) " +
+                        "state={\(self.audioOutput.diagnosticState())}"
+                )
+                if ready {
+                    self.resetAudioRecoveryRetryState()
+                } else {
+                    self.scheduleAudioRecoveryRetry(reason: reason)
+                }
+            }
+        }
+        audioRecoveryRetryWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private static func audioHardwarePropertyNames(
@@ -3517,59 +3907,122 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
 #endif
     }
 
+    /// 排一次原生键映射的恢复重试。
+    ///
+    /// - Parameter requiresReadyBridge: 蓝牙桥是否必须 ready。语音键持久化分支要求
+    ///   ready；设备匹配失败引发的那次不要求——设备已经匹配说明它就在位，只是 HID
+    ///   服务还没枚举出来，而重连时蓝牙桥恰好可能还没回到 ready。
     private func scheduleHIDMappingRecoveryIfNeeded(
-        restartSiriRemote: Bool = true
+        restartSiriRemote: Bool = true,
+        requiresReadyBridge: Bool = true,
+        verificationFailed: Bool = false
     ) {
         guard hidMappingRecoveryWorkItem == nil else { return }
-        guard let delay = HIDMappingRecoveryPolicy.retryDelay(
-            forAttempt: hidMappingRecoveryAttempt,
-            started: started,
-            readyBridgeCount: readyBluetoothBridgeCount,
-            hasMatchingServices: voiceFunctionMapper.hasMatchingServices
-        ) else {
-            if started,
-               readyBluetoothBridgeCount > 0,
-               !voiceFunctionMapper.hasMatchingServices,
-               hidMappingRecoveryAttempt == HIDMappingRecoveryPolicy.retryDelays.count {
+        // 只在新增的校验失败路径上跳过"映射已关闭"：既有两条路径的重排条件保持不变。
+        if verificationFailed, !settings.customMappingEnabled { return }
+        let hasMatchingServices = voiceFunctionMapper.hasMatchingServices
+        let delay: TimeInterval?
+        if verificationFailed {
+            delay = HIDMappingRecoveryPolicy.verificationFailedRetryDelay(
+                forAttempt: hidVerificationRecoveryAttempt,
+                started: started
+            )
+        } else if requiresReadyBridge {
+            delay = HIDMappingRecoveryPolicy.retryDelay(
+                forAttempt: hidMappingRecoveryAttempt,
+                started: started,
+                readyBridgeCount: readyBluetoothBridgeCount,
+                hasMatchingServices: hasMatchingServices
+            )
+        } else {
+            delay = HIDMappingRecoveryPolicy.deviceVerificationRetryDelay(
+                forAttempt: hidMappingRecoveryAttempt,
+                started: started,
+                hasMatchingServices: hasMatchingServices
+            )
+        }
+        guard let delay else {
+            if verificationFailed,
+               started,
+               hidVerificationRecoveryAttempt == HIDMappingRecoveryPolicy.retryDelays.count {
+                AppLogger.shared.write(
+                    "HID MAPPING RECOVERY exhausted attempts=\(hidVerificationRecoveryAttempt) " +
+                        "ready_bridges=\(readyBluetoothBridgeCount) trigger=mapping_not_verified"
+                )
+            } else if started,
+                      !hasMatchingServices,
+                      hidMappingRecoveryAttempt == HIDMappingRecoveryPolicy.retryDelays.count {
                 AppLogger.shared.write(
                     "HID MAPPING RECOVERY exhausted attempts=\(hidMappingRecoveryAttempt) " +
-                        "ready_bridges=\(readyBluetoothBridgeCount)"
+                        "ready_bridges=\(readyBluetoothBridgeCount) " +
+                        "trigger=\(Self.hidMappingRecoveryTrigger(requiresReadyBridge))"
                 )
             }
             return
         }
 
-        let attempt = hidMappingRecoveryAttempt + 1
-        hidMappingRecoveryAttempt = attempt
+        let attempt = (verificationFailed ? hidVerificationRecoveryAttempt : hidMappingRecoveryAttempt) + 1
+        if verificationFailed {
+            hidVerificationRecoveryAttempt = attempt
+            hidMappingRecoveryVerificationPending = true
+        } else {
+            hidMappingRecoveryAttempt = attempt
+        }
         hidMappingRecoveryGeneration &+= 1
         let generation = hidMappingRecoveryGeneration
         let workItem = DispatchWorkItem { [weak self] in
             guard let self, self.hidMappingRecoveryGeneration == generation else { return }
             self.hidMappingRecoveryWorkItem = nil
+            self.hidMappingRecoveryVerificationPending = false
             guard self.started,
-                  self.readyBluetoothBridgeCount > 0,
-                  !self.voiceFunctionMapper.hasMatchingServices
+                  !requiresReadyBridge || self.readyBluetoothBridgeCount > 0,
+                  verificationFailed || !self.voiceFunctionMapper.hasMatchingServices
             else {
                 self.cancelHIDMappingRecovery(reason: "conditions_changed")
                 return
             }
             AppLogger.shared.write(
                 "HID MAPPING RECOVERY applying attempt=\(attempt) " +
-                    "ready_bridges=\(self.readyBluetoothBridgeCount)"
+                    "ready_bridges=\(self.readyBluetoothBridgeCount) " +
+                    "trigger=\(verificationFailed ? "mapping_not_verified" : Self.hidMappingRecoveryTrigger(requiresReadyBridge))"
             )
             self.applyHIDSettings(restartSiriRemote: restartSiriRemote)
-            if !self.voiceFunctionMapper.hasMatchingServices {
+            // 校验失败类的重试不在这里自我续排：成功由 connected 状态收尾，
+            // 再次失败由新的回调重新排程，避免与 `completeHIDMappingRecoveryIfNeeded` 互相重置成死循环。
+            if !verificationFailed, !self.voiceFunctionMapper.hasMatchingServices {
                 self.scheduleHIDMappingRecoveryIfNeeded(
-                    restartSiriRemote: restartSiriRemote
+                    restartSiriRemote: restartSiriRemote,
+                    requiresReadyBridge: requiresReadyBridge
                 )
             }
         }
         hidMappingRecoveryWorkItem = workItem
         AppLogger.shared.write(
             "HID MAPPING RECOVERY scheduled attempt=\(attempt) " +
-                "delay_ms=\(Int(delay * 1_000)) ready_bridges=\(readyBluetoothBridgeCount)"
+                "delay_ms=\(Int(delay * 1_000)) ready_bridges=\(readyBluetoothBridgeCount) " +
+                "trigger=\(verificationFailed ? "mapping_not_verified" : Self.hidMappingRecoveryTrigger(requiresReadyBridge))"
         )
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+    }
+
+    /// 一次成功接管（含"旁听但已中和"）会收尾校验失败类重试，避免计数跨会话累积。
+    private func noteHIDMappingVerifiedConnected() {
+        guard hidVerificationRecoveryAttempt > 0 else { return }
+        let attempts = hidVerificationRecoveryAttempt
+        hidVerificationRecoveryAttempt = 0
+        if hidMappingRecoveryVerificationPending {
+            hidMappingRecoveryVerificationPending = false
+            hidMappingRecoveryGeneration &+= 1
+            hidMappingRecoveryWorkItem?.cancel()
+            hidMappingRecoveryWorkItem = nil
+        }
+        AppLogger.shared.write(
+            "HID MAPPING RECOVERY completed attempts=\(attempts) trigger=mapping_not_verified"
+        )
+    }
+
+    private static func hidMappingRecoveryTrigger(_ requiresReadyBridge: Bool) -> String {
+        requiresReadyBridge ? "bridge_ready" : "device_verification"
     }
 
     private func completeHIDMappingRecoveryIfNeeded() {
@@ -3596,6 +4049,286 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
         hidMappingRecoveryAttempt = 0
         AppLogger.shared.write(
             "HID MAPPING RECOVERY cancelled reason=\(reason) attempts=\(attempts)"
+        )
+    }
+
+    /// 唤醒后直接补写语音键映射，不等蓝牙桥跃迁。
+    ///
+    /// 只做映射这一件事，不重建 HID 监视、不重启 Siri Remote / Chromecast：
+    /// 唤醒时蓝牙可能还在恢复，重建监视只会增加 `HID START` 重复注册的风险。
+    ///
+    /// 四次尝试全部执行，不因某一次写入成功提前停止：唤醒初期可能先枚举到睡眠前的
+    /// 旧服务，写入"成功"后系统才重建出真正在用的服务；提前停止会漏掉后者。
+    private func scheduleVoiceFunctionMappingWakeRecovery() {
+        guard voiceWakeRecoveryWorkItem == nil else { return }
+        guard let delay = VoiceFunctionMappingWakeRecoveryPolicy.retryDelay(
+            forAttempt: voiceWakeRecoveryAttempt,
+            started: started
+        ) else {
+            if started, voiceWakeRecoveryAttempt >= VoiceFunctionMappingWakeRecoveryPolicy.retryDelays.count {
+                AppLogger.shared.write(
+                    "VOICE FN MAPPING wake_recovery phase=exhausted attempts=\(voiceWakeRecoveryAttempt)"
+                )
+            }
+            return
+        }
+        let attempt = voiceWakeRecoveryAttempt + 1
+        voiceWakeRecoveryAttempt = attempt
+        voiceWakeRecoveryGeneration &+= 1
+        let generation = voiceWakeRecoveryGeneration
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self, self.voiceWakeRecoveryGeneration == generation else { return }
+            self.voiceWakeRecoveryWorkItem = nil
+            guard self.started,
+                  self.settings.customMappingEnabled,
+                  !self.systemAudioSuspensionState.isSuspended
+            else {
+                self.cancelVoiceFunctionMappingWakeRecovery(reason: "conditions_changed")
+                return
+            }
+            // 语音进行中改写 `UserKeyMapping` 可能打断已经按住的 Fn；
+            // 这一次按下也来不及补救，直接放弃整条补写链。
+            guard !self.isStreaming, !self.bluetoothVoiceActive, !self.voiceKeyLatch.isHeld,
+                  !self.isVoiceUsageActive else {
+                self.cancelVoiceFunctionMappingWakeRecovery(reason: "voice_active")
+                return
+            }
+            let applied = self.applyVoiceFunctionMappingAfterWake()
+            AppLogger.shared.write(
+                "VOICE FN MAPPING wake_recovery phase=applied attempt=\(attempt) " +
+                    "result=\(applied ? "write_observed" : "not_applied") " +
+                    "mode=\(self.settings.voiceKeyMode.rawValue) " +
+                    "matched=\(self.voiceFunctionMapper.matchedServiceCount) native_delivery=unknown"
+            )
+            if self.voiceWakeRecoveryAttempt < VoiceFunctionMappingWakeRecoveryPolicy.retryDelays.count {
+                self.scheduleVoiceFunctionMappingWakeRecovery()
+            } else {
+                self.voiceWakeRecoveryAttempt = 0
+                AppLogger.shared.write(
+                    "VOICE FN MAPPING wake_recovery phase=completed attempts=\(attempt) " +
+                        "last_result=\(applied ? "write_observed" : "not_applied")"
+                )
+            }
+        }
+        voiceWakeRecoveryWorkItem = workItem
+        AppLogger.shared.write(
+            "VOICE FN MAPPING wake_recovery phase=scheduled attempt=\(attempt) " +
+                "delay_ms=\(Int(delay * 1_000))"
+        )
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+    }
+
+    private func applyVoiceFunctionMappingAfterWake() -> Bool {
+        // 与 `applyHIDSettings` 的模式判定保持一致：Fn 点按模式需要中和物理按键，
+        // 非 Fn 模式同样中和后由软件注入。
+        let neutralize = VoiceMappingHealthPolicy.expectedNeutralize(
+            voiceKeyMode: settings.voiceKeyMode,
+            fnTapModeEnabled: settings.voiceFnTapModeEnabled
+        )
+        // 只写语音键映射，不走 `applyVoiceFunctionMapping`：后者还会重建原生键
+        // 中和并在失败时排一整套 `applyHIDSettings` 重试，唤醒期间不需要。
+        voiceFunctionMapper.apply(
+            suppressPowerKey: false,
+            neutralizeVoiceKey: neutralize,
+            preservePowerKeyMapping: true
+        )
+        return voiceFunctionMapper.isApplied
+    }
+
+    private var isVoiceUsageActive: Bool {
+        !activeVoiceUsageProfileIDs.isEmpty || hasUnidentifiedVoiceUsage
+    }
+
+    private func noteVoiceUsage(profileID: UUID?, isDown: Bool) {
+        if let profileID {
+            if isDown {
+                activeVoiceUsageProfileIDs.insert(profileID)
+            } else {
+                activeVoiceUsageProfileIDs.remove(profileID)
+            }
+        } else {
+            hasUnidentifiedVoiceUsage = isDown
+        }
+        guard !isDown else {
+            voiceMappingCheckWorkItem?.cancel()
+            voiceMappingCheckWorkItem = nil
+            return
+        }
+        scheduleVoiceMappingCheck()
+    }
+
+    private func scheduleVoiceMappingCheck() {
+        voiceMappingCheckWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.voiceMappingCheckWorkItem = nil
+            guard self.started else { return }
+            self.verifyVoiceMappingAfterVoiceUsage()
+        }
+        voiceMappingCheckWorkItem = workItem
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + VoiceMappingHealthPolicy.repairDelay,
+            execute: workItem
+        )
+    }
+
+    private func verifyVoiceMappingAfterVoiceUsage() {
+        guard started, HardwareMappingWriteAuthorization.isAuthorized else { return }
+        guard !voiceFnTapSession.requiresCleanupBeforeMapping else {
+            cancelVoiceMappingRepair(reason: "mapping_cleanup")
+            return
+        }
+        if let voiceMappingLastRepairAt,
+           Date().timeIntervalSince(voiceMappingLastRepairAt) < VoiceMappingHealthPolicy.repairCooldown {
+            if !voiceMappingCooldownLogged {
+                voiceMappingCooldownLogged = true
+                AppLogger.shared.write(
+                    "VOICE FN MAPPING health phase=check result=deferred reason=cooldown"
+                )
+            }
+            return
+        }
+        let expectedNeutralize = VoiceMappingHealthPolicy.expectedNeutralize(
+            voiceKeyMode: settings.voiceKeyMode,
+            fnTapModeEnabled: settings.voiceFnTapModeEnabled
+        )
+        let verification = voiceFunctionMapper.verify(
+            expectedNeutralized: expectedNeutralize
+        )
+        guard verification.hasServices else {
+            cancelVoiceMappingRepair(reason: "no_service")
+            return
+        }
+        guard !verification.isHealthy else {
+            cancelVoiceMappingRepair(reason: "healthy")
+            return
+        }
+        voiceMappingRepairPending = true
+        voiceMappingRepairAttempt = 0
+        AppLogger.shared.write(
+            "VOICE FN MAPPING health phase=check result=mismatched trigger=voice_usage " +
+                "expected=\(expectedNeutralize ? "neutralized" : "fn") " +
+                "services=\(verification.serviceCount) verified=\(verification.verifiedCount)"
+        )
+        scheduleVoiceMappingRepair()
+    }
+
+    private func scheduleVoiceMappingRepair() {
+        voiceMappingRepairWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.voiceMappingRepairWorkItem = nil
+            guard self.started, self.voiceMappingRepairPending else { return }
+            switch VoiceMappingHealthPolicy.repairDisposition(
+                isStreaming: self.isStreaming,
+                isVoiceUsageActive: self.isVoiceUsageActive,
+                lastRepairAt: self.voiceMappingLastRepairAt,
+                now: Date()
+            ) {
+            case .deferVoiceActive:
+                self.voiceMappingRepairAttempt += 1
+                guard self.voiceMappingRepairAttempt <= VoiceMappingHealthPolicy.maximumActiveDeferrals else {
+                    self.cancelVoiceMappingRepair(reason: "voice_active_timeout")
+                    return
+                }
+                self.scheduleVoiceMappingRepair()
+            case .deferCooldown:
+                self.cancelVoiceMappingRepair(reason: "cooldown")
+            case .proceed:
+                self.performVoiceMappingRepair()
+            }
+        }
+        voiceMappingRepairWorkItem = workItem
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + VoiceMappingHealthPolicy.repairDelay,
+            execute: workItem
+        )
+    }
+
+    private func performVoiceMappingRepair() {
+        guard started, HardwareMappingWriteAuthorization.isAuthorized else {
+            cancelVoiceMappingRepair(reason: "not_authorized")
+            return
+        }
+        let expectedNeutralize = VoiceMappingHealthPolicy.expectedNeutralize(
+            voiceKeyMode: settings.voiceKeyMode,
+            fnTapModeEnabled: settings.voiceFnTapModeEnabled
+        )
+        let before = voiceFunctionMapper.verify(
+            expectedNeutralized: expectedNeutralize
+        )
+        guard before.hasServices, !before.isHealthy else {
+            cancelVoiceMappingRepair(reason: before.hasServices ? "already_healthy" : "no_service")
+            return
+        }
+        voiceMappingRepairPending = false
+        voiceMappingRepairAttempt = 0
+        voiceMappingLastRepairAt = Date()
+        voiceMappingCooldownLogged = false
+        AppLogger.shared.write(
+            "VOICE FN MAPPING health phase=repair result=started trigger=voice_usage " +
+                "expected=\(expectedNeutralize ? "neutralized" : "fn") " +
+                "services=\(before.serviceCount) verified=\(before.verifiedCount)"
+        )
+        let applied = voiceFunctionMapper.apply(
+            suppressPowerKey: false,
+            neutralizeVoiceKey: expectedNeutralize,
+            preservePowerKeyMapping: true
+        )
+        let after = voiceFunctionMapper.verify(
+            expectedNeutralized: expectedNeutralize
+        )
+        let voiceMappingEnabled = expectedNeutralize
+            ? after.isHealthy
+            : after.verifiedCount > 0
+        let repairResult = after.isHealthy
+            ? "repaired"
+            : (voiceMappingEnabled ? "partial" : "repair_failed")
+        if !isStreaming {
+            isVoiceTriggerEnabled = voiceMappingEnabled
+            voiceShortcutStatus = LocalizedMessage(
+                voiceMappingEnabled
+                    ? "voice_button.status.\(settings.voiceKeyMode.rawValue)_enabled"
+                    : "voice_button.status.waiting"
+            )
+        }
+        AppLogger.shared.write(
+            "VOICE FN MAPPING health phase=repair result=\(repairResult) " +
+                "trigger=voice_usage expected=\(expectedNeutralize ? "neutralized" : "fn") " +
+                "services=\(after.serviceCount) verified=\(after.verifiedCount) " +
+                "enabled=\(voiceMappingEnabled) write_observed=\(applied) native_delivery=unknown"
+        )
+    }
+
+    private func cancelVoiceMappingRepair(reason: String) {
+        guard voiceMappingRepairWorkItem != nil || voiceMappingRepairPending else { return }
+        voiceMappingRepairWorkItem?.cancel()
+        voiceMappingRepairWorkItem = nil
+        voiceMappingRepairPending = false
+        voiceMappingRepairAttempt = 0
+        AppLogger.shared.write(
+            "VOICE FN MAPPING health phase=cancelled reason=\(reason)"
+        )
+    }
+
+    private func resetVoiceMappingRepairState(reason: String) {
+        cancelVoiceMappingRepair(reason: reason)
+        voiceMappingCheckWorkItem?.cancel()
+        voiceMappingCheckWorkItem = nil
+        voiceMappingCooldownLogged = false
+        activeVoiceUsageProfileIDs.removeAll()
+        hasUnidentifiedVoiceUsage = false
+    }
+
+    private func cancelVoiceFunctionMappingWakeRecovery(reason: String) {
+        guard voiceWakeRecoveryWorkItem != nil || voiceWakeRecoveryAttempt > 0 else { return }
+        let attempts = voiceWakeRecoveryAttempt
+        voiceWakeRecoveryGeneration &+= 1
+        voiceWakeRecoveryWorkItem?.cancel()
+        voiceWakeRecoveryWorkItem = nil
+        voiceWakeRecoveryAttempt = 0
+        AppLogger.shared.write(
+            "VOICE FN MAPPING wake_recovery phase=cancelled reason=\(reason) attempts=\(attempts)"
         )
     }
 
@@ -3825,9 +4558,40 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
                     trigger: trigger
                 ) == true
             },
-            prepareNativeKeys: { [weak self] in self?.remoteNativeKeyMapper.prepare() == true },
+            // Same order as launch (`applyVoiceFunctionMapping`): the voice mapping
+            // is written first, the ordinary keys second. The voice mapping is not
+            // written while the voice key is held, because a device can be
+            // activated again at that time.
+            prepareNativeKeys: { [weak self] in
+                guard let self else { return false }
+                if !VoiceMappingHealthPolicy.voiceKeyIsActive(
+                    isStreaming: self.isStreaming,
+                    bluetoothVoiceActive: self.bluetoothVoiceActive,
+                    isVoiceKeyHeld: self.voiceKeyLatch.isHeld,
+                    isVoiceUsageActive: self.isVoiceUsageActive
+                ) {
+                    self.voiceFunctionMapper.apply(
+                        suppressPowerKey: false,
+                        neutralizeVoiceKey: VoiceMappingHealthPolicy.expectedNeutralize(
+                            voiceKeyMode: self.settings.voiceKeyMode,
+                            fnTapModeEnabled: self.settings.voiceFnTapModeEnabled
+                        ),
+                        preservePowerKeyMapping: true
+                    )
+                }
+                return self.remoteNativeKeyMapper.prepare()
+            },
             restoreNativeKeys: { [weak self] in self?.remoteNativeKeyMapper.restore() }
         )
+        // 设备匹配先于 HID 服务可枚举：重连时校验只跑一次就会得到 no_service，
+        // 不排一次重试的话设备永久不被接管，语音键的 F5→Fn 映射也再不会写回去。
+        monitor.onNativeMappingVerificationFailed = { [weak self] in
+            self?.scheduleHIDMappingRecoveryIfNeeded(
+                restartSiriRemote: false,
+                requiresReadyBridge: false,
+                verificationFailed: true
+            )
+        }
         monitor.claimsRuntimeButton = { [weak self] profileID, button in
             self?.claimsButtonGestureLearning(profileID: profileID) == true ||
             self?.membershipFeature.claimsCommonPhrase(
@@ -3849,6 +4613,7 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
             ) == true
         }
         monitor.onInputReset = { [weak self] profileID in
+            self?.resetVoiceMappingRepairState(reason: "hid_input_reset")
             if self?.buttonGestureLearningProfileID == profileID {
                 self?.cancelButtonGestureLearning(reason: "hid_input_reset")
             }
@@ -3856,6 +4621,11 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
         }
         monitor.onStatus = { [weak self, weak monitor] value in
             guard let self, let monitor else { return }
+            // 一次成功接管（含"旁听但已中和"）后收尾校验失败类重试。
+            if value.key.hasPrefix("button_mapping.status.connected") {
+                self.noteHIDMappingVerifiedConnected()
+            }
+
             if self.settings.selectedRemoteProfile?.model.isAppleSiriRemote == true {
                 return
             }
@@ -3868,12 +4638,20 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
             guard let self, profileID == self.settings.selectedRemoteProfileID else { return }
             self.activeRemoteButtons = buttons
         }
+        monitor.onVoiceUsageDown = { [weak self] profileID in
+            self?.noteVoiceUsage(profileID: profileID, isDown: true)
+        }
+        monitor.onVoiceUsageUp = { [weak self] profileID in
+            self?.noteVoiceUsage(profileID: profileID, isDown: false)
+        }
         monitor.onButtonPressed = { [weak self, weak monitor] profileID, fingerprint, button in
             guard let self, let monitor else {
                 return profileID.map { ($0, true) }
             }
-            let existingProfileID = profileID
-                ?? self.settings.profileID(forHIDFingerprint: fingerprint)
+            let existingProfileID = self.settings.hidRoutingProfileID(
+                reportedProfileID: profileID,
+                fingerprint: fingerprint
+            )
             let resolvedProfileID = existingProfileID
                 ?? self.settings.registerHIDRemote(fingerprint: fingerprint)
             if resolvedProfileID == self.settings.selectedRemoteProfileID,
@@ -6523,6 +7301,17 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
             )
             return
         }
+        if !isRC003Continuation, voiceKeyLatch.isHeld {
+            // The previous stop may still be waiting for the audio tail to
+            // drain. A new session owns the key now, so release the stale
+            // software hold before beginning the fresh press.
+            _ = releaseVoiceKeyIfNeeded(
+                owner: .bluetooth,
+                forceSoftware: false,
+                audioDiagnostic: bridge.audioDiagnostics
+            )
+            AppLogger.shared.write("VOICE KEY stale_release reason=new_bluetooth_session")
+        }
         if settings.voiceKeyMode != .function || settings.voiceFnTapModeEnabled {
             applyHIDSettings(allowVoiceKeyModeFallback: false)
         }
@@ -6796,6 +7585,18 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
             )
             return
         }
+        let voiceKeyMode = heldVoiceKeyMode ?? pendingVoiceKeyMode ?? settings.voiceKeyMode
+        if BluetoothVoiceStopPolicy.shouldForceHardwareVoiceKeyRelease(
+            mode: voiceKeyMode,
+            fnTapEnabled: settings.voiceFnTapModeEnabled,
+            isHeldByLatch: voiceKeyLatch.isHeld,
+            reason: bridge.lastVoiceStopReason
+        ) {
+            forceHardwareVoiceKeyRelease(
+                mode: voiceKeyMode,
+                audioDiagnostic: bridge.audioDiagnostics
+            )
+        }
         activeBluetoothVoiceDeviceIdentifier = nil
         loggedBluetoothVoiceAudioDeviceIdentifier = nil
         cancelVoiceSessionWarningTracking()
@@ -6803,7 +7604,6 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
         pendingBluetoothVoiceStartIdentifier = nil
         cancelPendingBluetoothVoiceAudio(reason: "remote_stop")
         pendingBluetoothVoiceStopRequested = false
-        releaseVoiceKeyIfNeeded(owner: .bluetooth, forceSoftware: false, audioDiagnostic: bridge.audioDiagnostics)
         cancelPendingCommandVoiceAudio(reason: "remote_stop")
         if longRecordingRequested {
             finishLongRecording(reason: "remote_stop")
@@ -6865,6 +7665,28 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
         audioOutput.logWhenPendingVoiceAudioDrains(
             context: "trace=\(traceID) model=\(bluetoothVoiceTraceModel.rawValue)"
         )
+        // Keep the voice key held until the already queued tail has actually
+        // reached the virtual microphone. This mirrors the Apple Remote and
+        // Chromecast stop paths; flush is still false, so pending audio is
+        // preserved rather than discarded.
+        audioOutput.endSessionAfterDraining(
+            source: "bluetooth_voice_stop",
+            operationID: UInt64(traceID),
+            maximumDelay: nil
+        ) { [weak self, weak bridge] outcome in
+            guard let self,
+                  self.activeBluetoothVoiceDeviceIdentifier == nil,
+                  !self.bluetoothVoiceActive
+            else { return }
+            self.releaseVoiceKeyIfNeeded(
+                owner: .bluetooth,
+                forceSoftware: false,
+                audioDiagnostic: bridge?.audioDiagnostics
+            )
+            AppLogger.shared.write(
+                "VOICE KEY tail_release trace=\(traceID) completion=\(outcome.rawValue)"
+            )
+        }
         let delivery = voiceAudioDeliveryDiagnosticSnapshot()
         let publicVoiceResult: (phase: String, result: String, reason: String) =
             bluetoothVoiceDecodedSampleCount == 0
@@ -7593,19 +8415,49 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
         KeyboardHoldExecution.shared.end(reason: reason)
     }
 
-    private func performExternalConfiguredAction(_ configured: ConfiguredButtonAction) -> Bool {
-        guard !macroFeature.hasPendingPortableImport else { return false }
+    @discardableResult
+    func performExternalConfiguredAction(_ configured: ConfiguredButtonAction) -> Bool {
+        guard !macroFeature.hasPendingPortableImport else {
+            presentButtonActionFailureNotice()
+            return false
+        }
         if configured.action == .combinationAction {
-            return macroFeature.executeMacro(id: configured.macroID)
+            let handled = macroFeature.executeMacro(id: configured.macroID)
+            if !handled { presentButtonActionFailureNotice() }
+            return handled
         }
         let applicationProfile = settings.customApplicationProfile(
             id: configured.applicationProfileID
         )
+        var customApplicationFocusAllowed = true
         if configured.action == .openCustomApplication {
-            guard let profile = applicationProfile,
-                !settings.portableApplicationRequiresVerification(profile),
-                NSWorkspace.shared.urlForApplication(withBundleIdentifier: profile.bundleIdentifier) != nil
-            else { return false }
+            let requiresVerification = applicationProfile.map {
+                settings.portableApplicationRequiresVerification($0)
+            } ?? false
+            let applicationURL = applicationProfile.flatMap {
+                customApplicationURLResolver($0.bundleIdentifier)
+            }
+            switch CustomApplicationLaunchPlan.resolve(
+                profile: applicationProfile,
+                requiresVerification: requiresVerification,
+                applicationURL: applicationURL
+            ) {
+            case .unavailable:
+                AppLogger.shared.write(
+                    "BUTTON ACTION action=openCustomApplication phase=failed " +
+                        "result=unavailable reason=profile_or_application_missing"
+                )
+                presentButtonActionFailureNotice()
+                return false
+            case .open(let focusAllowed):
+                customApplicationFocusAllowed = focusAllowed
+                if !focusAllowed {
+                    AppLogger.shared.write(
+                        "BUTTON ACTION action=openCustomApplication phase=requested " +
+                            "result=dispatched focus=skipped reason=verification_pending"
+                    )
+                }
+            }
         }
         let requestID = settings.voiceFnTapModeEnabled
             ? VoiceInputDestinationIntent.resolve(
@@ -7613,15 +8465,43 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
                 applicationProfile: applicationProfile
             ).map { voiceInputDestinationCoordinator.beginTargetSwitch(intent: $0) }
             : nil
-        let handled = KeyboardInjector.send(
+        let handled = externalActionSender(
             configured.action,
-            shortcut: configured.shortcut,
-            applicationProfile: applicationProfile
+            configured.shortcut,
+            applicationProfile,
+            customApplicationFocusAllowed
         )
-        if !handled, let requestID {
-            voiceInputDestinationCoordinator.cancel(requestID: requestID, reason: .actionFailed)
+        if !handled {
+            presentButtonActionFailureNotice()
+            if let requestID {
+                voiceInputDestinationCoordinator.cancel(requestID: requestID, reason: .actionFailed)
+            }
+        } else if configured.action == .openCustomApplication, !customApplicationFocusAllowed {
+            presentCustomApplicationVerificationNotice()
         }
         return handled
+    }
+
+    private func presentButtonActionFailureNotice() {
+        Task { @MainActor in
+            NoticeCenter.shared.show(Notice(
+                tier: .warning,
+                title: noticeLocalized("button_mapping.action_failed.title"),
+                text: noticeLocalized("button_mapping.action_failed.detail"),
+                position: .bottom
+            ))
+        }
+    }
+
+    private func presentCustomApplicationVerificationNotice() {
+        Task { @MainActor in
+            NoticeCenter.shared.show(Notice(
+                tier: .warning,
+                title: noticeLocalized("button_mapping.pending_verification.title"),
+                text: noticeLocalized("button_mapping.pending_verification.detail"),
+                position: .bottom
+            ))
+        }
     }
 
     private func handleVoiceInputDestinationState(_ state: VoiceInputDestinationState) {
@@ -8262,6 +9142,7 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
         }
         isAudioOutputReady = audioOutput.isReadyForTestTone
         guard !isAudioOutputReady else {
+            invalidatePendingAudioRecovery()
             AppLogger.shared.write(
                 "SYSTEM AUDIO resume_skipped reason=\(reason) already_ready=true " +
                     "state={\(audioOutput.diagnosticState())}"
@@ -8736,6 +9617,9 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
 
     private func beginVoiceSessionIfNeeded(audioDiagnosticOperationID: UInt64? = nil) {
         guard !isStreaming else { return }
+        // 系统禁用 event tap 后的恢复只在新的语音会话开始时重试一次，
+        // 避免在输入投递路径上原地重启用引发超时循环。
+        hidEventSuppressor.reenableAfterSystemDisable()
         privateFeature.startVoiceSession()
         cancelTestToneIfNeeded(
             statusMessage: LocalizedMessage("audio.test_tone.blocked_voice_active"),
@@ -8969,6 +9853,26 @@ final class BridgeAppModel: NSObject, ObservableObject, XiaomiBluetoothBridgeDel
                 "result=event_submitted target_response=unknown"
         )
         return true
+    }
+
+    private func forceHardwareVoiceKeyRelease(
+        mode: VoiceKeyMode,
+        audioDiagnostic: ATVVAudioDiagnostics?
+    ) {
+        guard mode.usesHardwareMapping else { return }
+        let submitted = KeyboardInjector.setVoiceKeyPressed(mode, isPressed: false)
+        if submitted {
+            audioDiagnostic?.softwareKey(edge: "up", mode: mode.rawValue, result: "event_submitted")
+            AppLogger.shared.write(
+                "VOICE KEY mode=\(mode.rawValue) edge=up result=event_submitted " +
+                    "reason=remote_timeout_commit target_response=unknown"
+            )
+        } else {
+            audioDiagnostic?.softwareKey(edge: "up", mode: mode.rawValue, result: "event_submit_failed")
+            AppLogger.shared.write(
+                "VOICE KEY mode=\(mode.rawValue) edge=up failed reason=remote_timeout_commit"
+            )
+        }
     }
 
     @discardableResult

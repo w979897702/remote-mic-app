@@ -202,7 +202,7 @@ enum OnboardingAIAssistantPrompt {
     5. 选择可用的无线麦 SayAll 音频输出设备，并保留当前增益。第三方语音工具必须把同一设备选择为麦克风；需要调整增益时，在无线麦 SayAll 真实语音测试页调整。
     6. 只修改无线麦 SayAll 自己的配置，不读取或修改第三方语音工具的私有文件、数据库、沙盒或未公开协议。
     7. 配置成功后，将无线麦 SayAll 向导停在真实语音测试步骤，不要跳过语音、音频、按键和文字上屏验证，也不要把写入配置当成验证成功。
-    8. 如果需要 macOS 权限、用户选择或真实说话测试，明确告诉我还缺哪一步；JSON 返回 configured 或 permission_required 只表示 staged 配置已准备，不能表示真实语音验证已完成。
+    8. 如果需要 macOS 权限（蓝牙、输入监控、辅助功能〔新名称：设备控制和数据访问〕）、用户选择或真实说话测试，明确告诉我还缺哪一步；JSON 返回 configured 或 permission_required 只表示 staged 配置已准备，不能表示真实语音验证已完成。
 
     请使用命令返回的 JSON 结果判断成功或失败，并在失败时说明具体原因。不要伪造完成状态。
     """
@@ -220,7 +220,7 @@ enum OnboardingAIAssistantPrompt {
     5. Select an available SayAll audio output device and keep the current gain. The third-party voice typing app must select the same device as its microphone; adjust the gain only on SayAll’s real voice-test page if needed.
     6. Modify only SayAll’s own configuration. Do not read or modify private files, databases, sandboxes, or undocumented protocols of third-party voice typing apps.
     7. After configuration, leave SayAll at the real voice-test step. Do not skip voice, audio, button, or text-on-screen verification, and do not treat a written configuration as proof of success.
-    8. If macOS permissions, a user choice, or a real spoken test is still required, tell me exactly what remains. A JSON status of configured or permission_required means only that staged configuration is prepared; it does not mean real voice verification is complete.
+    8. If macOS permissions (Bluetooth, Input Monitoring, Accessibility [new name: Device Control and Data Access]), a user choice, or a real spoken test is still required, tell me exactly what remains. A JSON status of configured or permission_required means only that staged configuration is prepared; it does not mean real voice verification is complete.
 
     Use the command’s JSON result to determine success or failure, and explain the concrete reason if it fails. Never fabricate completion.
     """

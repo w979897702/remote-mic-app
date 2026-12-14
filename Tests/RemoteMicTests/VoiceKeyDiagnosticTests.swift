@@ -74,6 +74,7 @@ struct VoiceKeyDiagnosticTests {
         )
         let mapper = RemoteVoiceFunctionMapper(
             diagnosticLogger: { lines.append($0) },
+            canWrite: { true },
             serviceProvider: { [service] }
         )
 
@@ -93,7 +94,7 @@ struct VoiceKeyDiagnosticTests {
             setMappings: { mappings = $0; return true }
         )
         var services = [service]
-        let mapper = RemoteVoiceFunctionMapper(serviceProvider: { services })
+        let mapper = RemoteVoiceFunctionMapper(canWrite: { true }, serviceProvider: { services })
 
         #expect(mapper.apply())
         #expect(mapper.voiceMappingReadbackMatched == true)

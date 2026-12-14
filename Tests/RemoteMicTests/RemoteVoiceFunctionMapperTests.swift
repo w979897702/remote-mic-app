@@ -17,7 +17,7 @@ struct RemoteVoiceFunctionMapperTests {
         let first = MappingServiceBox(registryID: 1, mappings: original)
         let second = MappingServiceBox(registryID: 2, mappings: original, acceptsWrites: false)
         var services: [RemoteVoiceMappingService] = []
-        let mapper = RemoteVoiceFunctionMapper { services }
+        let mapper = RemoteVoiceFunctionMapper(canWrite: { true }) { services }
 
         #expect(!mapper.apply(neutralizeVoiceKey: true))
         #expect(!BridgeAppModel.canStartBluetoothVoice(
@@ -160,18 +160,18 @@ struct RemoteVoiceFunctionMapperTests {
         let original = [HIDUsageMapping(source: 0x0000_0007_0000_0004, destination: 5)]
         let first = MappingServiceBox(registryID: 1, mappings: original)
         let second = MappingServiceBox(registryID: 2, mappings: original, acceptsWrites: false)
-        let mapper = RemoteVoiceFunctionMapper { [first.service, second.service] }
+        let mapper = RemoteVoiceFunctionMapper(canWrite: { true }) { [first.service, second.service] }
 
         #expect(!mapper.apply(neutralizeVoiceKey: true))
         #expect(!mapper.isVoiceKeyNeutralized)
         #expect(first.mappings == original)
-        #expect(first.writeCount == 2)
-        #expect(second.writeCount == 1)
+        #expect(first.writeCount == 3)
+        #expect(second.writeCount == 2)
     }
 
     @Test func neutralizationFailsWhenThereIsNoCompleteTargetService() {
         let missingID = MappingServiceBox(registryID: nil, mappings: [])
-        let mapper = RemoteVoiceFunctionMapper { [missingID.service] }
+        let mapper = RemoteVoiceFunctionMapper(canWrite: { true }) { [missingID.service] }
 
         #expect(!mapper.apply(neutralizeVoiceKey: true))
         #expect(mapper.hasMatchingServices)
@@ -181,7 +181,7 @@ struct RemoteVoiceFunctionMapperTests {
     }
 
     @Test func reportsWhenNoMatchingRemoteServiceIsPresent() {
-        let mapper = RemoteVoiceFunctionMapper { [] }
+        let mapper = RemoteVoiceFunctionMapper(canWrite: { true }) { [] }
 
         #expect(!mapper.apply(neutralizeVoiceKey: true))
         #expect(!mapper.hasMatchingServices)
@@ -192,7 +192,7 @@ struct RemoteVoiceFunctionMapperTests {
     @Test func failedRollbackKeepsTheOriginalMappingForLaterRestore() {
         let original = [HIDUsageMapping(source: 0x0000_0007_0000_0004, destination: 5)]
         var firstMappings = original
-        var firstWriteResults = [true, false, true]
+        var firstWriteResults = [true, true, false, true]
         let first = RemoteVoiceMappingService(
             registryID: 1,
             readMappings: { firstMappings },
@@ -204,7 +204,7 @@ struct RemoteVoiceFunctionMapperTests {
             }
         )
         let second = MappingServiceBox(registryID: 2, mappings: original, acceptsWrites: false)
-        let mapper = RemoteVoiceFunctionMapper { [first, second.service] }
+        let mapper = RemoteVoiceFunctionMapper(canWrite: { true }) { [first, second.service] }
 
         #expect(!mapper.apply(neutralizeVoiceKey: true))
         #expect(firstMappings == [
@@ -227,7 +227,7 @@ struct RemoteVoiceFunctionMapperTests {
         )
         let safe = MappingServiceBox(registryID: 3, locationID: 202, mappings: [])
         let unknown = MappingServiceBox(registryID: 4, locationID: nil, mappings: [])
-        let mapper = RemoteVoiceFunctionMapper {
+        let mapper = RemoteVoiceFunctionMapper(canWrite: { true }) {
             [first.service, duplicateFailure.service, safe.service, unknown.service]
         }
 
@@ -238,7 +238,7 @@ struct RemoteVoiceFunctionMapperTests {
 
     @Test func powerSuppressionWithoutADeviceLocationFailsClosed() {
         let unknown = MappingServiceBox(registryID: 1, locationID: nil, mappings: [])
-        let mapper = RemoteVoiceFunctionMapper { [unknown.service] }
+        let mapper = RemoteVoiceFunctionMapper(canWrite: { true }) { [unknown.service] }
 
         #expect(mapper.apply(suppressPowerKey: true))
         #expect(!mapper.isPowerKeySuppressed)
